@@ -1,0 +1,26 @@
+id: fleet
+name: Fleet
+description: Self-hosted multi-client BitTorrent web UI for qBittorrent, Deluge, Transmission, and rTorrent.
+links:
+  homepage: https://github.com/krate-apps/fleet
+  documentation: https://github.com/krate-apps/fleet/blob/main/docs/user/install.md
+  source: https://github.com/krate-apps/fleet
+  krate_docs: https://runkrate.com/docs/software/official/fleet
+tier: free
+visibility: system
+category: download
+install_mode: local
+password_constraints:
+  min_length: 8
+  max_length: 128
+  require_upper: false
+  require_digit: false
+autocomplete_options:
+  - -b
+ui_options:
+  store_install: false
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
