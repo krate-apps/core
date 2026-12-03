@@ -7,7 +7,6 @@ links:
   source: https://github.com/krate-apps/fleet
   krate_docs: https://runkrate.com/docs/software/official/fleet
 tier: free
-visibility: system
 category: download
 install_mode: local
 password_constraints:
@@ -18,7 +17,6 @@ password_constraints:
 autocomplete_options:
   - -b
 ui_options:
-  store_install: false
   branches:
     options:
       - main
