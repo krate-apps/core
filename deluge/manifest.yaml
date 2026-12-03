@@ -47,6 +47,7 @@ systemd:
       variables:
         PORT: "{default_port}"
         CONFIG_DIR: "{config_dir}"
+        DELUGE_WEB_ENABLED: "1"
   exec:
     start:
       - /bin/bash
