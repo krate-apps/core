@@ -1,0 +1,109 @@
+id: jdownloader
+multi_user: true
+proxy:
+  mode: static
+  portal_auth: true
+runtime:
+  kind: systemd
+  service_template: jdownloader@.service
+dependencies:
+  apt:
+    common:
+      packages: openjdk-21-jre-headless git curl ca-certificates
+install:
+  release:
+    base: http://installer.jdownloader.org/
+    asset: JDownloader.jar
+  layout:
+    backup_dir: /home/%i/.krate/backups/jdownloader
+    data_dir: /home/%i/.config/jdownloader
+    install_dir: /opt/%i/jdownloader
+    temp_dir: /home/%i/.tmp/jdownloader
+  executable:
+    - /opt/%i/jdownloader/JDownloader.jar
+    - /opt/%i/jdownloader/jdownloader-run
+    - /usr/local/bin/pnpm
+systemd:
+  unit:
+    TimeoutStopSec: 60
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/jdownloader
+  environment:
+    file:
+      path: /home/%i/.krate/applications/jdownloader.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/jdownloader
+        HOME: /home/%i
+        JAVA_TOOL_OPTIONS: "-Djava.awt.headless=true"
+        NODE_ENV: production
+        PNPM_HOME: /home/%i/.local/share/pnpm
+        PATH: /home/%i/.local/share/pnpm/bin:/home/%i/.local/share/pnpm:/usr/local/bin:/usr/bin:/bin
+        JDWEB_HOST: "127.0.0.1"
+        JDWEB_PORT: "{default_port}"
+        JDWEB_ENABLED: "1"
+        JD_API_PORT: "{ssl_port}"
+        JD_API_URL: "http://127.0.0.1:{ssl_port}"
+        XDG_DOWNLOAD_DIR: /home/%i/medias/jdownloader/staging/downloads
+        JDWEB_DB_PATH: /home/%i/.config/jdownloader/jdweb.sqlite
+        JDWEB_STAGING_DIR: /home/%i/medias/jdownloader/staging
+        JDWEB_MOVIES_DIR: /home/%i/medias/jdownloader/library/movies
+        JDWEB_SHOWS_DIR: /home/%i/medias/jdownloader/library/shows
+        JDWEB_OTHER_DIR: /home/%i/medias/jdownloader/library/other
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/jdownloader
+      - /home/%i/.config/jdownloader
+      - /home/%i/.local/share/pnpm
+      - /home/%i/medias/jdownloader/staging/downloads
+      - /home/%i/medias/jdownloader/staging/movies
+      - /home/%i/medias/jdownloader/staging/shows
+      - /home/%i/medias/jdownloader/library/movies
+      - /home/%i/medias/jdownloader/library/shows
+      - /home/%i/medias/jdownloader/library/other
+      - /opt/%i/jdownloader
+    start:
+      - /opt/%i/jdownloader/jdownloader-run
+files:
+  service: /etc/systemd/system/jdownloader@.service
+  config:
+    - /home/%i/.krate/applications/jdownloader.env
+    - /home/%i/.config/jdownloader/cfg/org.jdownloader.api.RemoteAPIConfig.json
+    - /home/%i/.config/jdownloader/cfg/org.jdownloader.api.myjdownloader.MyJDownloaderSettings.json
+    - /home/%i/.config/jdownloader/cfg/org.jdownloader.settings.GeneralSettings.json
+  database:
+    - /home/%i/.config/jdownloader/jdweb.sqlite
+  proxy:
+    - /etc/caddy/softwares/%i.jdownloader.caddy
+  binary:
+    - /opt/%i/jdownloader/JDownloader.jar
+    - /opt/%i/jdownloader/jdownloader-run
+    - /opt/%i/jdownloader/jdweb/server/dist/index.js
+autogen:
+  - default_port
+  - ssl_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/jdownloader
+      - /home/%i/.tmp/jdownloader
+      - /home/%i/.krate/backups/jdownloader
+      - /home/%i/.krate/applications
+      - /home/%i/.local/share/pnpm
+      - /home/%i/.cache
+      - /opt/%i/jdownloader
+      - /home/%i/medias/jdownloader
+    read_only: []
+version:
+  probes:
+    - type: http_json
+      url: "http://127.0.0.1:{default_port}{root_url}/api/health"
+      field: version
+      requires: active
+    - type: file
+      path: "{data_dir}/VERSION"

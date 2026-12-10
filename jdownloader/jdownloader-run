@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Starts JDownloader (local API) and optionally jdweb (public UI) under one systemd unit.
+set -euo pipefail
+
+: "${JD_API_PORT:?}"
+
+install_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+node_bin="${HOME}/.local/share/pnpm/bin/node"
+jd_jar="${install_dir}/JDownloader.jar"
+jdweb_dir="${install_dir}/jdweb"
+jd_pid=
+web_pid=
+JDWEB_ENABLED="${JDWEB_ENABLED:-1}"
+
+cleanup() {
+	trap - EXIT INT TERM
+	[[ -z "${web_pid}" ]] || kill "${web_pid}" 2>/dev/null || true
+	[[ -z "${jd_pid}" ]] || kill "${jd_pid}" 2>/dev/null || true
+	[[ -z "${web_pid}" ]] || wait "${web_pid}" 2>/dev/null || true
+	[[ -z "${jd_pid}" ]] || wait "${jd_pid}" 2>/dev/null || true
+}
+
+trap 'exit 143' INT TERM
+trap cleanup EXIT
+
+[[ -f "${jd_jar}" ]] || {
+	printf 'jdownloader-run: missing %s\n' "${jd_jar}" >&2
+	exit 1
+}
+
+/usr/bin/java -Djava.awt.headless=true -jar "${jd_jar}" &
+jd_pid=$!
+
+if [[ "${JDWEB_ENABLED}" == "1" || "${JDWEB_ENABLED}" == "true" || "${JDWEB_ENABLED}" == "on" ]]; then
+	: "${JDWEB_PORT:?}"
+	[[ -x "${node_bin}" ]] || {
+		printf 'jdownloader-run: missing node at %s\n' "${node_bin}" >&2
+		exit 1
+	}
+	[[ -f "${jdweb_dir}/server/dist/index.js" ]] || {
+		printf 'jdownloader-run: missing jdweb build at %s/server/dist/index.js\n' "${jdweb_dir}" >&2
+		exit 1
+	}
+	(
+		cd "${jdweb_dir}"
+		exec "${node_bin}" server/dist/index.js
+	) &
+	web_pid=$!
+fi
+
+set +e
+if [[ -n "${web_pid}" ]]; then
+	wait -n "${jd_pid}" "${web_pid}"
+else
+	wait "${jd_pid}"
+fi
+status=$?
+set -e
+exit "${status}"
