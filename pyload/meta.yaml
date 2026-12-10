@@ -1,0 +1,24 @@
+id: pyload
+name: pyLoad
+description: "Free and open-source download manager with a modern web UI (pyload-ng)."
+links:
+  homepage: https://pyload.net
+  documentation: https://github.com/pyload/pyload/wiki
+  source: https://github.com/pyload/pyload
+  krate_docs: https://runkrate.com/docs/software/community/pyload
+tier: free
+category: download
+install_mode: local
+password_constraints:
+  min_length: 8
+  max_length: 128
+  require_upper: false
+  require_digit: false
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/pyload/pyload
+# @project KRATE
+# @description pyLoad — uv venv + pip install pyload-ng from git main/develop; web UI on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	zenfw::workspace::uv::install
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port cfg_file prefix storage_dir
+	storage_dir="/home/${username}/medias/pyload/Downloads"
+	mkdir -p "${storage_dir}" "${data_dir}/settings" "/home/${username}/.tmp/${app_name}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${storage_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	cfg_file="${data_dir}/settings/pyload.cfg"
+	prefix="${url_base%/}"
+	[[ "${prefix}" == "/" ]] && prefix=""
+	# Seed default cfg from package if missing (first start also copies it).
+	if [[ ! -f "${cfg_file}" ]]; then
+		_seed_cfg "${cfg_file}" || true
+	fi
+	if [[ -f "${cfg_file}" ]]; then
+		_patch_cfg "${cfg_file}" "${default_port}" "${prefix}" "${storage_dir}"
+	fi
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	zenfw::service::manage stop "${service_unit}" >/dev/null 2>&1 || true
+	_provision_user "${storage_dir}"
+	# Persist the web UI password so Activity / automation can probe without relying
+	# solely on krate.<user> (which may be rotated independently of pyLoad).
+	if [[ -n "${user_password:-}" ]]; then
+		zenfw::vault::save "${username}.${app_name}" "${user_password}" application 2>/dev/null \
+			|| zenfw::vault::update "${username}.${app_name}" "${user_password}" application 2>/dev/null \
+			|| true
+	fi
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_provision_runtime
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_provision_runtime() {
+	printf '3.12\n' >"${install_dir}/.python-version"
+	zenfw::workspace::venv::create "${install_dir}" "${username}" false
+	local branch
+	branch="$(app::update_branch)"
+	# Install from the mapped git branch (main / develop). --pre covers pre-release package metadata.
+	zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"UV_PYTHON=3.12 uv pip install --upgrade --pre 'pyload-ng[all] @ git+https://github.com/${app_repo}.git@${branch}'" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.pyload.uv_pip_install_pyload_ng_from_failed" "${app_name}" "${branch}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	test -x "${install_dir}/.venv/bin/pyload"
+	_patch_login_assets
+	local detected_ver
+	detected_ver="$("${install_dir}/.venv/bin/python" -c 'import pyload; print(pyload.__version__)')" || detected_ver=""
+	app::version::set "${detected_ver:-unknown}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
+
+_patch_login_assets() {
+	local blueprint
+	blueprint="$(find "${install_dir}/.venv" -path '*/pyload/webui/app/blueprints/app_blueprint.py' -print -quit)"
+	[[ -n "${blueprint}" && -f "${blueprint}" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.pyload.pyload_web_blueprint_not_found" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	if grep -Fq 'if filename != "login.html" and not is_authenticated():' "${blueprint}"; then
+		sed -i \
+			's/if filename != "login.html" and not is_authenticated():/if filename not in ("login.html", "js\/base.js") and not is_authenticated():/' \
+			"${blueprint}"
+	fi
+	grep -Fq 'if filename not in ("login.html", "js/base.js") and not is_authenticated():' "${blueprint}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.pyload.unable_to_allow_login_page_assets" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+}
+
+_provision_user() {
+	local storage_dir="${1:?}" db_file init_cmd provision_cmd
+	local user_q password_q db_q
+	db_file="${data_dir}/data/pyload.db"
+	if [[ ! -f "${db_file}" ]]; then
+		printf -v init_cmd \
+			'.venv/bin/pyload --userdir %q --tempdir %q --storagedir %q --pidfile %q --dry-run' \
+			"${data_dir}" "/home/${username}/.tmp/${app_name}" "${storage_dir}" \
+			"/home/${username}/.tmp/${app_name}/bootstrap.pid"
+		zenfw::workspace::user::run "${username}" "${install_dir}" "${init_cmd}"
+	fi
+	printf -v user_q '%q' "${username}"
+	printf -v password_q '%q' "${user_password}"
+	printf -v db_q '%q' "${db_file}"
+	provision_cmd=".venv/bin/python -c 'import sqlite3,sys; from pyload.core.database.user_database import _check_password,_gensalt,_salted_password; db=sqlite3.connect(sys.argv[1]); password=_salted_password(sys.argv[3],_gensalt()); updated=db.execute(\"UPDATE users SET password=?, role=0, permission=0 WHERE name=?\",(password,sys.argv[2])).rowcount; db.execute(\"INSERT INTO users (name,password,role,permission) SELECT ?,?,0,0 WHERE ?=0\",(sys.argv[2],password,updated)); db.commit(); stored=db.execute(\"SELECT password FROM users WHERE name=?\",(sys.argv[2],)).fetchone(); assert stored and _check_password(stored[0],sys.argv[3])' ${db_q} ${user_q} ${password_q}"
+	zenfw::workspace::user::run "${username}" "${install_dir}" "${provision_cmd}"
+}
+
+_seed_cfg() {
+	local cfg_file="${1:?}"
+	local default_cfg
+	default_cfg="$(find "${install_dir}/.venv" -path '*/pyload/core/config/default.cfg' -print -quit 2>/dev/null || true)"
+	[[ -n "${default_cfg}" && -f "${default_cfg}" ]] || return 1
+	mkdir -p "$(dirname "${cfg_file}")"
+	zenfw::fs::copy "${default_cfg}" "${cfg_file}"
+	zenfw::permission::private::set "${cfg_file}" "${username}" "${username}"
+}
+
+_patch_cfg() {
+	local cfg_file="${1:?}" port="${2:?}" prefix="${3:?}" storage_dir="${4:?}"
+	sed -i -E \
+		-e 's/^([[:space:]]*\S+[[:space:]]+host[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*=[[:space:]]?).*/\1127.0.0.1/' \
+		-e "s/^([[:space:]]*\\S+[[:space:]]+port[[:space:]]*:[[:space:]]*\"[^\"]*\"[[:space:]]*=[[:space:]]?).*/\\1${port}/" \
+		-e "s|^([[:space:]]*\\S+[[:space:]]+prefix[[:space:]]*:[[:space:]]*\"[^\"]*\"[[:space:]]*=[[:space:]]?).*|\\1${prefix}|" \
+		-e "s|^([[:space:]]*folder[[:space:]]+storage_folder[[:space:]]*:[[:space:]]*\"[^\"]*\"[[:space:]]*=[[:space:]]?).*|\\1${storage_dir}|" \
+		"${cfg_file}"
+}
