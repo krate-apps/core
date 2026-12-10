@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/muxarr/muxarr
+# @project KRATE
+# @description Muxarr — git clone, .NET publish Muxarr.Web; ASP.NET on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	zenfw::dependency::apt::install_inline "git curl ca-certificates wget build-essential mkvtoolnix ffmpeg" || true
+	_ensure_dotnet_sdk "10.0"
+	_provision
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	zenfw::fs::env::set "${env_file}" "ASPNETCORE_URLS" "http://127.0.0.1:${default_port}"
+	zenfw::fs::env::set "${env_file}" "ASPNETCORE_ENVIRONMENT" "Production"
+	zenfw::fs::env::set "${env_file}" "ASPNETCORE_HTTP_PORTS" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "ConnectionStrings__DefaultConnection" \
+		"Data Source=/home/${username}/.config/muxarr/muxarr.db"
+	zenfw::fs::env::set "${env_file}" "DOTNET_BUNDLE_EXTRACT_BASE_DIR" "/home/${username}/.tmp/${app_name}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	[[ -e "${install_dir}/Muxarr.Web" ]] && zenfw::permission::exec_exec::set "${install_dir}/Muxarr.Web" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_ensure_dotnet_sdk "10.0"
+	_provision
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_work_dir() {
+	local d="${temp_dir:-}"
+	[[ -n "${d}" ]] || d="/home/${username}/.tmp/${app_name}"
+	mkdir -p "${d}"
+	printf '%s' "${d}"
+}
+
+_provision() {
+	local src publish_dir bin work
+	work="$(_work_dir)"
+	src="${work}/src"
+	publish_dir="${work}/publish"
+	rm -rf "${src}" "${publish_dir}"
+	mkdir -p "${src}" "${install_dir}"
+	# Do not pre-create publish/ as root (755): dotnet publish as the user then gets EACCES.
+	# Source tarball via GitHub API is optional; clone uses git protocol (no rate limit).
+	if ! app::release::get "${src}" "${app_repo}" source; then
+		rm -rf "${src}"
+		mkdir -p "${src}"
+		zenfw::git::clone "${app_repo}" "${src}" || return 1
+		app::write_version "$(app::release::detect_version "" "${src}" || true)" || true
+	fi
+	_patch_base_path "${src}"
+	zenfw::permission::read_exec::set "${work}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${src}" "${username}" "${username}"
+	export DOTNET_ROOT="${DOTNET_ROOT:-/usr/share/dotnet}"
+	export PATH="${DOTNET_ROOT}:/usr/local/bin:${PATH}"
+	[[ -x "${DOTNET_ROOT}/dotnet" ]] || zenfw::verify::command dotnet || \
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.dotnet_missing" "${app_name}")"
+	zenfw::status::info "dotnet publish Muxarr.Web"
+	zenfw::workspace::dotnet::publish "${username}" "${src}" "Muxarr.Web/Muxarr.Web.csproj" "${publish_dir}" \
+		-r linux-x64 || \
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.muxarr.dotnet_publish_muxarr_web_failed" "${app_name}")"
+	find "${install_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+	for f in "${publish_dir}"/* "${publish_dir}"/.[!.]*; do
+		[[ -e "${f}" ]] || continue
+		zenfw::fs::copy "${f}" "${install_dir}/$(basename "${f}")"
+	done
+	bin="${install_dir}/Muxarr.Web"
+	if [[ ! -x "${bin}" ]]; then
+		# Framework-dependent fallback layout.
+		if [[ -f "${install_dir}/Muxarr.Web.dll" ]]; then
+			cat >"${bin}" <<EOF
+#!/usr/bin/env bash
+exec dotnet "\$(dirname "\$0")/Muxarr.Web.dll" "\$@"
+EOF
+			zenfw::permission::exec_exec::set "${bin}" "${username}" "${username}"
+		fi
+	fi
+	[[ -e "${bin}" ]] && zenfw::permission::exec_exec::set "${bin}" "${username}" "${username}"
+	[[ -f "${install_dir}/Muxarr.Web.dll" || -x "${bin}" ]] || \
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.muxarr.muxarr_web_publish_output_missing" "${app_name}")"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	[[ -e "${install_dir}/Muxarr.Web" ]] && zenfw::permission::exec_exec::set "${install_dir}/Muxarr.Web" "${username}" "${username}"
+	rm -rf "${src}" "${publish_dir}"
+}
+
+_patch_base_path() {
+	local src="$1" base program web_root unpatched
+	base="${url_base%/}"
+	[[ -n "${base}" && "${base}" != "/" ]] || return 0
+	program="${src}/Muxarr.Web/Program.cs"
+	web_root="${src}/Muxarr.Web"
+	sed -i "/var app = b.Build();/a\\
+\\
+ app.UsePathBase(\"${base}\");" "${program}"
+	find "${web_root}" -type f \( -name '*.razor' -o -name '*.cs' \) -exec sed -i \
+		-e "s|href=\"/|href=\"${base}/|g" \
+		-e "s|action=\"/|action=\"${base}/|g" \
+		-e "s|src=\"/|src=\"${base}/|g" \
+		-e "s|NavigateTo(\"/|NavigateTo(\"${base}/|g" \
+		-e "s|NavigateTo(\\\$\"/|NavigateTo(\\\$\"${base}/|g" \
+		-e "s|Redirect(\"/|Redirect(\"${base}/|g" {} +
+	grep -Fq "app.UsePathBase(\"${base}\");" "${program}"
+	grep -Fq "<base href=\"${base}/\"/>" "${web_root}/Components/App.razor"
+	unpatched="$(
+		grep -R -E '(href|action|src)="/|NavigateTo\(\$?"/|Redirect\("/' "${web_root}" |
+			grep -vF "${base}/" || true
+	)"
+	[[ -z "${unpatched}" ]]
+}
+
+# Ensure a .NET SDK matching channel (muxarr global.json → 10.x). Prefer apt, else official install script.
+_ensure_dotnet_sdk() {
+	local channel="${1:-10.0}" ver major want script deb arch
+	export DOTNET_ROOT="${DOTNET_ROOT:-/usr/share/dotnet}"
+	export PATH="${DOTNET_ROOT}:/usr/local/bin:${PATH}"
+	want="${channel%%.*}"
+	if [[ -x "${DOTNET_ROOT}/dotnet" ]]; then
+		ver="$("${DOTNET_ROOT}/dotnet" --version 2>/dev/null || true)"
+		major="${ver%%.*}"
+		[[ -n "${major}" && "${major}" =~ ^[0-9]+$ && "${major}" -ge "${want}" ]] && return 0
+	fi
+	if zenfw::verify::command dotnet; then
+		ver="$(dotnet --version 2>/dev/null || true)"
+		major="${ver%%.*}"
+		if [[ -n "${major}" && "${major}" =~ ^[0-9]+$ && "${major}" -ge "${want}" ]]; then
+			return 0
+		fi
+	fi
+	zenfw::dependency::apt::install_inline "dotnet-sdk-${channel}" || \
+		zenfw::dependency::apt::install_inline "dotnet-sdk-8.0" || true
+	if zenfw::verify::command dotnet; then
+		ver="$(dotnet --version 2>/dev/null || true)"
+		major="${ver%%.*}"
+		if [[ -n "${major}" && "${major}" =~ ^[0-9]+$ && "${major}" -ge "${want}" ]]; then
+			return 0
+		fi
+	fi
+	# Microsoft package repo (Debian/Ubuntu) then retry apt.
+	arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+	deb="$(mktemp --suffix=.deb)"
+	if curl -fsSL "https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb" -o "${deb}" 2>/dev/null || \
+		curl -fsSL "https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb" -o "${deb}" 2>/dev/null; then
+		dpkg -i "${deb}" >/dev/null 2>&1 || true
+		zenfw::dependency::apt::update || true
+		zenfw::dependency::apt::install_inline "dotnet-sdk-${channel}" || true
+	fi
+	rm -f "${deb}"
+	if zenfw::verify::command dotnet; then
+		ver="$(dotnet --version 2>/dev/null || true)"
+		major="${ver%%.*}"
+		if [[ -n "${major}" && "${major}" =~ ^[0-9]+$ && "${major}" -ge "${want}" ]]; then
+			return 0
+		fi
+	fi
+	script="$(mktemp --suffix=.sh)"
+	curl -fsSL https://dot.net/v1/dotnet-install.sh -o "${script}"
+	bash "${script}" --channel "${channel}" --install-dir "${DOTNET_ROOT}" || {
+		rm -f "${script}"
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.dotnet_install_sh_failed_for_channel" "${app_name}" "${channel}")"
+	}
+	rm -f "${script}"
+	ln -sfn "${DOTNET_ROOT}/dotnet" /usr/local/bin/dotnet 2>/dev/null || true
+	export PATH="${DOTNET_ROOT}:/usr/local/bin:${PATH}"
+	[[ -x "${DOTNET_ROOT}/dotnet" ]] || zenfw::verify::command dotnet || \
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.dotnet_still_missing_after_install_script" "${app_name}")"
+}
