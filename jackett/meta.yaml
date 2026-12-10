@@ -1,0 +1,24 @@
+id: jackett
+name: Jackett
+description: "Torrent and NZB indexer proxy."
+links:
+  homepage: https://github.com/Jackett/Jackett
+  documentation: https://github.com/Jackett/Jackett/wiki
+  source: https://github.com/Jackett/Jackett
+  krate_docs: https://runkrate.com/docs/software/community/jackett
+tier: free
+category: indexers
+install_mode: local
+password_constraints:
+  min_length: 8
+  max_length: 128
+  require_upper: false
+  require_digit: false
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
