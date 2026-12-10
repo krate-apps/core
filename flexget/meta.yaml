@@ -1,0 +1,12 @@
+id: flexget
+name: FlexGet
+description: "Multipurpose automation for torrents, NZBs, and feeds; daemon with optional web UI."
+links:
+  homepage: https://flexget.com/
+  documentation: https://flexget.com/
+  source: https://github.com/Flexget/Flexget
+  krate_docs: https://runkrate.com/docs/software/community/flexget
+tier: pro
+category: automation
+install_mode: local
+ui_options:

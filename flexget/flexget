@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/flexget/flexget
+# @project KRATE
+# @description FlexGet — uv venv + pip install flexget; daemon + web UI on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	zenfw::workspace::uv::install
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" true false
+	_config
+}
+
+_config() {
+	local default_port config_file base _i
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	config_file="${data_dir}/config.yml"
+	base="${url_base%/}"
+	[[ "${base}" == "/" ]] && base=""
+	if [[ ! -f "${config_file}" ]]; then
+		cat >"${config_file}" <<EOF
+# FlexGet — add tasks, then restart flexget@${username}.
+# Docs: https://flexget.com/
+web_server:
+  bind: 127.0.0.1
+  port: ${default_port}
+  web_ui: true
+  base_url: "${base}"
+
+schedules:
+  - tasks: '*'
+    interval:
+      hours: 1
+
+tasks: {}
+EOF
+	else
+		zenfw::yaml::update_key "${config_file}" "web_server.bind" "127.0.0.1" 2>/dev/null || true
+		zenfw::yaml::update_key "${config_file}" "web_server.port" "${default_port}" 2>/dev/null || true
+		zenfw::yaml::update_key "${config_file}" "web_server.web_ui" "true" 2>/dev/null || true
+		zenfw::yaml::update_key "${config_file}" "web_server.base_url" "${base}" 2>/dev/null || true
+	fi
+	zenfw::fs::env::set "${env_file}" "FLEXGET_PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+	# Daemon creates db-config.sqlite on first start.
+	for _i in 1 2 3 4 5 6 7 8; do
+		[[ -f "${data_dir}/db-config.sqlite" ]] && break
+		sleep 1
+	done
+	_secure
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_provision_runtime
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+# FlexGet only creates a "flexget" web user. Set the KRATE password, then rename that row.
+_secure() {
+	local cfg="${data_dir}/config.yml"
+	[[ -x "${install_dir}/.venv/bin/flexget" && -n "${user_password:-}" ]] || return 0
+	zenfw::workspace::user::run "${username}" "${data_dir}" \
+		"'${install_dir}/.venv/bin/flexget' -c '${cfg}' web passwd '${user_password}'" || true
+	if [[ -f "${data_dir}/db-config.sqlite" ]] && zenfw::verify::command sqlite3; then
+		sqlite3 "${data_dir}/db-config.sqlite" \
+			"UPDATE users SET name='${username}' WHERE id=(SELECT id FROM users ORDER BY id LIMIT 1);" \
+			2>/dev/null || true
+	fi
+	zenfw::vault::save "${username}.${app_name}" "${user_password}" application 2>/dev/null || true
+}
+
+_provision_runtime() {
+	printf '3.12\n' >"${install_dir}/.python-version"
+	zenfw::workspace::venv::create "${install_dir}" "${username}" false
+	zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"UV_PYTHON=3.12 uv pip install --upgrade flexget" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.flexget.uv_pip_install_flexget_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	test -x "${install_dir}/.venv/bin/flexget"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
