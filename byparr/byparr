@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/byparr/byparr
+# @project KRATE
+# @description Byparr — app handler (clone Git, uv sync, Playwright Firefox, systemd).
+# FastAPI + invisible-playwright (FlareSolverr-compatible /v1). Pas de conteneur Docker.
+set -euo pipefail
+
+_clone() {
+	local dest="${1:?}" ref
+	ref="$(app::update_branch)"
+	case "${ref}" in
+	beta | develop | development | dev | nightly | canary) ref=main ;;
+	esac
+	rm -rf "${dest:?}" 2>/dev/null || true
+	mkdir -p "${dest}"
+	zenfw::git::clone "${app_repo}" "${dest}" "${ref}"
+}
+
+_add() {
+	zenfw::workspace::uv::install
+	_clone "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" true false
+	_config
+	_verify
+}
+
+_config() {
+	local default_port
+	default_port="${service_default_port}"
+	mkdir -p "$(dirname "${env_file}")"
+	printf 'HOST=127.0.0.1\nPORT=%s\nLOG_LEVEL=INFO\n' "${default_port}" >"${env_file}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	zenfw::service::manage start "${service_unit}" 180 || zenfw::service::manage restart "${service_unit}" 180
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_clone "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	_config
+	_verify
+	zenfw::software::backup::create "${app_name}" "user" "${install_dir}" "${username}"
+}
+
+_provision_runtime() {
+	printf '3.14\n' > "${install_dir}/.python-version"
+	zenfw::workspace::user::run "${username}" "${install_dir}" "UV_PYTHON=3.14 uv sync --frozen" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.shared.uv_sync_failed_in" "${app_name}" "${install_dir}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::workspace::user::run "${username}" "${install_dir}" ".venv/bin/python -m playwright install firefox" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.byparr.playwright_firefox_install_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::workspace::user::run "${username}" "${install_dir}" ".venv/bin/python -m invisible_playwright fetch" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.byparr.invisible_playwright_fetch_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
+
+# After restart: wait for FastAPI to answer on /docs, then exercise /v1 against a Cloudflare-protected URL.
+_verify() {
+	local port base resp
+	port="$(printf '%s\n' "${service_default_port:-}" | tr -cd '0-9')"
+	[[ -n "${port}" && "${port}" != "0" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.shared.probe_missing_listen_port_after_autogen" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	base="http://127.0.0.1:${port}"
+	zenfw::request::wait::ping "${base}/docs" 120 1000 false || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.byparr.probe_fastapi_did_not_become_ready_on_docs" "${app_name}" "${base}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	resp="$(curl -fsS --max-time 180 -X POST "${base}/v1" \
+		-H 'Content-Type: application/json' \
+		--data-raw '{"url":"https://www.hetzner.com","max_timeout":120}')"
+	if ! grep -Eq '"status"[[:space:]]*:[[:space:]]*"?(ok|200)"?' <<< "${resp}"; then
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.byparr.probe_v1_did_not_return_ok_for_hetzner_com_check_c_09ff5aaa" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		printf '%s\n' "${resp}" | head -c 1200 >&2
+		printf '\n' >&2
+		return 1
+	fi
+}
