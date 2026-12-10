@@ -1,0 +1,98 @@
+id: calibre
+multi_user: true
+proxy:
+  script_name: true
+runtime:
+  kind: systemd
+  service_template: calibre@.service
+dependencies:
+  apt:
+    common:
+      packages: calibre ca-certificates curl python3 build-essential imagemagick sqlite3
+install:
+  layout:
+    backup_dir: /home/%i/.krate/backups/calibre
+    data_dir: /home/%i/.config/calibre
+    install_dir: /opt/%i/calibre
+    temp_dir: /home/%i/.tmp/calibre
+  release:
+    branches:
+      main: release
+      beta: master
+  executable:
+    - /opt/%i/calibre/.venv/bin/cps
+    - /usr/bin/calibre-server
+systemd:
+  unit:
+    TimeoutStopSec: 40
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/calibre
+  environment:
+    file:
+      path: /home/%i/.krate/applications/calibre.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/calibre
+        HOME: /home/%i
+        PYTHONUNBUFFERED: "1"
+        PYTHONDONTWRITEBYTECODE: "1"
+        CALIBRE_DBPATH: /home/%i/.config/calibre
+        CACHE_DIRECTORY: /home/%i/.config/calibre/cache
+        CALIBRE_PORT: "{default_port}"
+        CALIBRE_LIBRARY: /home/%i/.config/calibre/library
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/calibre
+      - /home/%i/.config/calibre/library
+      - /home/%i/.config/calibre/cache
+      - /home/%i/.cache/uv
+      - /home/%i/.local/share/uv
+    start:
+      - /opt/%i/calibre/.venv/bin/cps
+      - -i
+      - "127.0.0.1"
+      - -p
+      - /home/%i/.config/calibre/app.db
+files:
+  service: /etc/systemd/system/calibre@.service
+  config:
+    - /home/%i/.krate/applications/calibre.env
+    - /home/%i/.config/calibre/app.db
+  database:
+    - /home/%i/.config/calibre/library/metadata.db
+  proxy:
+    - /etc/caddy/softwares/%i.calibre.caddy
+  binary:
+    - /opt/%i/calibre/.venv/bin/cps
+    - /usr/bin/calibre-server
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/calibre
+      - /home/%i/.tmp/calibre
+      - /home/%i/.cache/uv
+      - /home/%i/.local/share/uv
+      - /home/%i/.krate/backups/calibre
+      - /home/%i/.krate/applications
+      - /opt/%i/calibre/.venv
+    read_only:
+      - /opt/%i/calibre
+version:
+  probes:
+    - type: pip
+      venv: "{install_dir}/.venv"
+      package: calibreweb
+    - type: executable
+      cmd: /usr/bin/calibre-server
+      args: --version
+      regex: '([0-9]+\.[0-9]+[^\s]*)'
+      requires: inactive
+    - type: file
+      path: "{data_dir}/VERSION"

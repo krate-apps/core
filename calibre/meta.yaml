@@ -1,0 +1,19 @@
+id: calibre
+name: Calibre
+description: "Calibre library with content server (calibre-server) and Calibre-Web UI; shared library, ebook-convert included."
+links:
+  homepage: https://calibre-ebook.com/
+  documentation: https://manual.calibre-ebook.com/server.html
+  source: https://github.com/kovidgoyal/calibre
+  krate_docs: https://runkrate.com/docs/software/community/calibre
+tier: free
+category: media
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
