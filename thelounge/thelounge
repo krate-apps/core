@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/thelounge/thelounge
+# @project KRATE
+# @description The Lounge — pnpm latest (main) or next (beta); start on loopback + Caddy.
+set -euo pipefail
+
+readonly _NODE_VERSION="22.19.0"
+
+_node() { printf '%s' "/home/${username}/.local/share/pnpm/bin/node"; }
+_cli() { printf '%s' "${install_dir}/node_modules/thelounge/index.js"; }
+
+_add() {
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision
+	_config
+	_secure
+}
+
+_config() {
+	local default_port config_js
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	config_js="${data_dir}/config.js"
+	if [[ ! -f "${config_js}" ]]; then
+		cat >"${config_js}" <<EOF
+"use strict";
+module.exports = {
+  public: false,
+  host: "127.0.0.1",
+  port: ${default_port},
+  bind: undefined,
+  reverseProxy: true,
+  theme: "default",
+  prefetch: false,
+};
+EOF
+	fi
+	sed -i -E \
+		-e 's/^([[:space:]]*host:[[:space:]]*)[^,]+/\1"127.0.0.1"/' \
+		-e "s/^([[:space:]]*port:[[:space:]]*)[^,]+/\\1${default_port}/" \
+		-e 's/^([[:space:]]*reverseProxy:[[:space:]]*)[^,]+/\1true/' \
+		-e 's/^([[:space:]]*public:[[:space:]]*)[^,]+/\1false/' \
+		"${config_js}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	rm -f "${install_dir}/thelounge-run"
+	[[ -d "${install_dir}/node_modules/.bin" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/.bin" "${username}" "${username}"
+	[[ -e "${install_dir}/node_modules/thelounge/index.js" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/thelounge/index.js" "${username}" "${username}"
+	[[ -e "$(_node)" ]] && zenfw::permission::exec_exec::set "$(_node)" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::generate "${app_name}" false false
+	# generate rewrites the env file from the manifest; re-apply extras afterwards.
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "THELOUNGE_HOME" "${data_dir}"
+	zenfw::fs::env::set "${env_file}" "NODE_ENV" "production"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	rm -f "${install_dir}/thelounge-run"
+	[[ -d "${install_dir}/node_modules/.bin" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/.bin" "${username}" "${username}"
+	[[ -e "${install_dir}/node_modules/thelounge/index.js" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/thelounge/index.js" "${username}" "${username}"
+	[[ -e "$(_node)" ]] && zenfw::permission::exec_exec::set "$(_node)" "${username}" "${username}"
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_provision
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_secure() {
+	local users_dir node_bin cli
+	users_dir="${data_dir}/users"
+	node_bin="$(_node)"
+	cli="$(_cli)"
+	mkdir -p "${users_dir}"
+	if [[ -f "${users_dir}/${username}.json" ]]; then
+		return 0
+	fi
+	# Prefer non-interactive add; fall back to stdin password prompt.
+	if ! zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"export THELOUNGE_HOME='${data_dir}' PATH='/home/${username}/.local/share/pnpm/bin:/usr/local/bin:/usr/bin:/bin'; '${node_bin}' '${cli}' add '${username}' --password '${user_password}'" 2>/dev/null; then
+		zenfw::workspace::user::run "${username}" "${install_dir}" \
+			"export THELOUNGE_HOME='${data_dir}' PATH='/home/${username}/.local/share/pnpm/bin:/usr/local/bin:/usr/bin:/bin'; printf '%s\\n%s\\n' '${user_password}' '${user_password}' | '${node_bin}' '${cli}' add '${username}'" || {
+			printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.thelounge.thelounge_add_user_failed_create_the_account_via_cli" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+			return 0
+		}
+	fi
+	zenfw::vault::save "${username}.${app_name}" "${user_password}" application
+}
+
+# npm latest/next ship dist/; git master does not, and index.js exits 1 without it.
+# thelounge@4.5.x depends on github:kiwiirc/irc-framework#9578e59 — a short SHA
+# that is gone from that repo, so pnpm cannot resolve it. Force the published npm package.
+_write_package_files() {
+	local spec
+	spec="$(app::update_branch)"
+	[[ "${spec}" == "release" ]] && spec="latest"
+	cat >"${install_dir}/package.json" <<EOF
+{
+  "name": "krate-thelounge",
+  "private": true,
+  "description": "KRATE-managed thelounge install",
+  "dependencies": {
+    "thelounge": "${spec}"
+  },
+  "overrides": {
+    "irc-framework": "4.14.0"
+  },
+  "scripts": {
+    "krate:ready": "true"
+  }
+}
+EOF
+	cat >"${install_dir}/pnpm-workspace.yaml" <<'EOF'
+packages:
+  - .
+overrides:
+  irc-framework: 4.14.0
+engineStrict: false
+strictDepBuilds: false
+dangerouslyAllowAllBuilds: true
+EOF
+	cat >"${install_dir}/.pnpmfile.cjs" <<'EOF'
+function readPackage(pkg) {
+	if (pkg.dependencies && typeof pkg.dependencies["irc-framework"] === "string") {
+		if (pkg.dependencies["irc-framework"].includes("kiwiirc/irc-framework")) {
+			pkg.dependencies["irc-framework"] = "4.14.0";
+		}
+	}
+	return pkg;
+}
+module.exports = { hooks: { readPackage } };
+EOF
+	cat >"${install_dir}/.npmrc" <<'EOF'
+engine-strict=false
+strict-dep-builds=false
+audit=false
+ignore-dep-scripts=false
+dangerouslyAllowAllBuilds=true
+use-node-version=22.19.0
+manage-package-manager-versions=true
+EOF
+}
+
+_provision() {
+	local build_env pnpm_home
+	pnpm_home="/home/${username}/.local/share/pnpm"
+	mkdir -p "${install_dir}"
+	_write_package_files
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::workspace::pnpm::prepare "${username}"
+	build_env="PNPM_HOME=${pnpm_home} PATH=${pnpm_home}/bin:${pnpm_home}:/usr/local/bin:/usr/bin:/bin CI=true HUSKY=0 NODE_ENV=production"
+	zenfw::workspace::node::build "${install_dir}" "${username}" krate:ready "${build_env}"
+	test -f "$(_cli)"
+	test -f "${install_dir}/node_modules/thelounge/dist/server/index.js"
+	test -x "$(_node)"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	rm -f "${install_dir}/thelounge-run"
+	[[ -d "${install_dir}/node_modules/.bin" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/.bin" "${username}" "${username}"
+	[[ -e "${install_dir}/node_modules/thelounge/index.js" ]] && zenfw::permission::exec_exec::set "${install_dir}/node_modules/thelounge/index.js" "${username}" "${username}"
+	[[ -e "$(_node)" ]] && zenfw::permission::exec_exec::set "$(_node)" "${username}" "${username}"
+}

@@ -1,0 +1,85 @@
+id: thelounge
+multi_user: true
+proxy:
+  mode: strip_prefix
+  portal_auth: true
+  rewrite_location: true
+runtime:
+  kind: systemd
+  service_template: thelounge@.service
+dependencies:
+  apt:
+    common:
+      packages: git curl ca-certificates
+install:
+  release:
+    branches:
+      main: release
+      beta: next
+  layout:
+    backup_dir: /home/%i/.krate/backups/thelounge
+    data_dir: /home/%i/.config/thelounge
+    install_dir: /opt/%i/thelounge
+    temp_dir: /home/%i/.tmp/thelounge
+  executable:
+    - /home/%i/.local/share/pnpm/bin/node
+systemd:
+  unit:
+    TimeoutStopSec: 40
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/thelounge
+  environment:
+    file:
+      path: /home/%i/.krate/applications/thelounge.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/thelounge
+        HOME: /home/%i
+        NODE_ENV: production
+        THELOUNGE_HOME: /home/%i/.config/thelounge
+        PNPM_HOME: /home/%i/.local/share/pnpm
+        PATH: /home/%i/.local/share/pnpm/bin:/home/%i/.local/share/pnpm:/usr/local/bin:/usr/bin:/bin
+        PORT: "{default_port}"
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/thelounge
+      - /home/%i/.config/thelounge
+      - /home/%i/.local/share/pnpm
+      - /home/%i/.local/share/pnpm/bin
+    start:
+      - /home/%i/.local/share/pnpm/bin/node
+      - /opt/%i/thelounge/node_modules/thelounge/index.js
+      - start
+files:
+  service: /etc/systemd/system/thelounge@.service
+  config:
+    - /home/%i/.config/thelounge/config.js
+    - /home/%i/.krate/applications/thelounge.env
+  proxy:
+    - /etc/caddy/softwares/%i.thelounge.caddy
+  binary:
+    - /home/%i/.local/share/pnpm/bin/node
+    - /opt/%i/thelounge/node_modules/thelounge/index.js
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/thelounge
+      - /home/%i/.tmp/thelounge
+      - /home/%i/.krate/backups/thelounge
+      - /home/%i/.krate/applications
+      - /home/%i/.local/share/pnpm
+      - /home/%i/.cache
+      - /opt/%i/thelounge
+    read_only: []
+version:
+  probes:
+    - type: file
+      path: "{install_dir}/node_modules/thelounge/package.json"
+      field: version
