@@ -1,0 +1,12 @@
+id: posterr
+name: Posterr
+description: "Digital poster display for Plex, Sonarr and Radarr."
+links:
+  homepage: https://github.com/petersem/posterr
+  documentation: https://github.com/petersem/posterr#readme
+  source: https://github.com/petersem/posterr
+  krate_docs: https://runkrate.com/docs/software/community/posterr
+tier: pro
+category: management
+install_mode: local
+ui_options:
