@@ -1,0 +1,12 @@
+id: lingarr
+name: Lingarr
+description: "Automated subtitle translation for Radarr and Sonarr."
+links:
+  homepage: https://github.com/lingarr-translate/lingarr
+  documentation: https://github.com/lingarr-translate/lingarr#readme
+  source: https://github.com/lingarr-translate/lingarr
+  krate_docs: https://runkrate.com/docs/software/community/lingarr
+tier: pro
+category: automation
+install_mode: local
+ui_options:

@@ -1,0 +1,85 @@
+id: lingarr
+multi_user: true
+runtime:
+  kind: systemd
+  service_template: lingarr@.service
+dependencies:
+  apt:
+    common:
+      packages: git curl ca-certificates wget build-essential python3
+install:
+  layout:
+    backup_dir: /home/%i/.krate/backups/lingarr
+    data_dir: /home/%i/.config/lingarr
+    install_dir: /opt/%i/lingarr
+    temp_dir: /home/%i/.tmp/lingarr
+  executable:
+    - /opt/%i/lingarr/Lingarr.Server
+systemd:
+  unit:
+    TimeoutStopSec: 60
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/lingarr
+  environment:
+    file:
+      path: /home/%i/.krate/applications/lingarr.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/lingarr
+        HOME: /home/%i
+        DOTNET_ROOT: /usr/share/dotnet
+        PATH: /usr/share/dotnet:/usr/local/bin:/usr/bin:/bin
+        DOTNET_BUNDLE_EXTRACT_BASE_DIR: /home/%i/.tmp/lingarr
+        ASPNETCORE_URLS: "http://127.0.0.1:{default_port}"
+        ASPNETCORE_ENVIRONMENT: Production
+        DB_CONNECTION: sqlite
+        SQLITE_DB_PATH: /home/%i/.config/lingarr/local.db
+        DB_HANGFIRE_SQLITE_PATH: /home/%i/.config/lingarr/Hangfire.db
+        BASE_PATH: "{url_base}"
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/lingarr
+      - /home/%i/.config/lingarr
+    start:
+      - /opt/%i/lingarr/Lingarr.Server
+files:
+  service: /etc/systemd/system/lingarr@.service
+  config:
+    - /home/%i/.krate/applications/lingarr.env
+    - /home/%i/.config/lingarr/local.db
+  proxy:
+    - /etc/caddy/softwares/%i.lingarr.caddy
+  binary:
+    - /opt/%i/lingarr/Lingarr.Server
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/lingarr
+      - /home/%i/.tmp/lingarr
+      - /home/%i/.krate/backups/lingarr
+      - /home/%i/.krate/applications
+      - /home/%i/.cache/nuget
+      - /home/%i/.cache/dotnet
+      - /home/%i/.cache/npm
+      - /opt/%i/lingarr
+    read_only: []
+version:
+  probes:
+    - type: file
+      path: "{data_dir}/VERSION"
+    - type: http_json
+      url: "http://127.0.0.1:{default_port}{root_url}/api/version"
+      field: currentVersion
+      requires: active
+  latest:
+    probes:
+      - type: http_json
+        url: https://api.github.com/repos/lingarr-translate/lingarr/releases/latest
+        field: tag_name
