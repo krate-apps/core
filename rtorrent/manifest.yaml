@@ -1,0 +1,99 @@
+id: rtorrent
+multi_user: true
+runtime:
+  kind: systemd
+  service_template: rtorrent@.service
+dependencies:
+  apt:
+    common:
+      packages: strace tmux libtinyxml2-dev
+install:
+  layout:
+    install_dir: /opt/%i/rtorrent
+    backup_dir: /home/%i/.krate/backups/rtorrent
+    config_dir: /home/%i/.config/rtorrent
+    # data_dir is wiped on uninstall — keep config here, never ~/medias (downloads survive).
+    data_dir: /home/%i/.config/rtorrent
+    medias_dir: /home/%i/medias/rtorrent
+    downloads_dir: /home/%i/medias/rtorrent/downloads
+    torrents_dir: /home/%i/medias/rtorrent/torrents
+    incomplete_dir: /home/%i/medias/rtorrent/incomplete
+    logs_dir: /home/%i/medias/rtorrent/logs
+    session_dir: /home/%i/medias/rtorrent/.sessions
+    watch_dir: /home/%i/medias/rtorrent/.watch
+    watch_load_dir: /home/%i/medias/rtorrent/.watch/load
+    watch_start_dir: /home/%i/medias/rtorrent/.watch/start
+    temp_dir: /home/%i/.tmp/rtorrent
+  executable:
+    - /home/%i/.krate/active/rtorrent/usr/bin/rtorrent
+systemd:
+  unit:
+    Type: notify
+    NotifyAccess: all
+    TimeoutStartSec: "45"
+    KillMode: control-group
+    WorkingDirectory: /home/%i/
+    Restart: on-failure
+    RestartSec: 5
+    TimeoutStopSec: 30
+    LimitNOFILE: "16384"
+    Group: krate
+    UMask: "0007"
+    SupplementaryGroups: krate
+  environment:
+    file:
+      path: /home/%i/.krate/applications/rtorrent.env
+      mode: "0600"
+      variables:
+        TERM: xterm
+        PATH: /home/%i/.local/bin:/home/%i/.krate/active/rtorrent/usr/bin:/usr/local/bin:/usr/bin:/bin
+  exec:
+    # One YAML element = one systemd argv token (service::generate quotes spaced paths).
+    pre:
+      - +/bin/sh
+      - /opt/Krate/share/applications/official/rtorrent/bin/rtorrent-pre.sh
+      - "%i"
+    start:
+      - /bin/sh
+      - /opt/Krate/share/applications/official/rtorrent/bin/rtorrent-run.sh
+      - "%i"
+    stop:
+      - /usr/bin/tmux
+      - -S
+      - /run/krate/user/%i.rtorrent.tmux
+      - -f
+      - /dev/null
+      - kill-session
+      - -t
+      - rtorrent-%i
+files:
+  service: /etc/systemd/system/rtorrent@.service
+  config:
+    - /home/%i/.krate/applications/rtorrent.env
+    - /home/%i/.config/rtorrent/.rtorrent.rc
+  proxy:
+    - /etc/caddy/softwares/path/%i.rtorrent.caddy
+    - /etc/caddy/softwares/host/%i.rtorrent.caddy
+  binary:
+    - /home/%i/.krate/active/rtorrent/usr/bin/rtorrent
+autogen:
+  - port_range
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/medias/rtorrent
+      - /home/%i/.krate/backups/rtorrent
+      - /home/%i/.tmp/rtorrent
+      - /home/%i/.config/rtorrent
+      - /run/krate/user
+      - /var/run/%i
+    read_only:
+      - /home/%i/.krate/active/rtorrent
+      - /opt/Krate/vendor
+      - /etc/caddy/auth/local/users.json
+version:
+  probes:
+    - type: vendor_symlink
+      path: "/home/{username}/.krate/active/rtorrent"
+      pattern: "_([0-9][^_]*)$"
