@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/airsonic/airsonic
+# @project KRATE
+# @description Airsonic-Advanced — GitHub airsonic.war + JRE on loopback with Caddy.
+set -euo pipefail
+
+_add() {
+	mkdir -p "${install_dir}"
+	app::release::fetch_file "$(app::cfg install.release.asset)" "${install_dir}/airsonic.war"
+	_config
+	_secure
+}
+
+_config() {
+	local default_port bin
+	mkdir -p "${data_dir}/transcode" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	for bin in ffmpeg lame; do
+		zenfw::verify::command "${bin}" && ln -sfn "$(command -v "${bin}")" "${data_dir}/transcode/${bin}"
+	done
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	# Lifecycle may pre-create env with only PORT=; set AIRSONIC_* before generate/start.
+	zenfw::fs::env::set "${env_file}" "AIRSONIC_PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "AIRSONIC_HOME" "${data_dir}"
+	zenfw::fs::env::set "${env_file}" "AIRSONIC_CONTEXT_PATH" "${url_base}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::generate "${app_name}" false false
+	zenfw::service::manage restart "${service_unit}"
+}
+
+# REST helpers — API max is 1.15.0; adminRole defaults to false; REST cannot delete "admin".
+_rest() {
+	local method="${1:?}" u="${2:?}" p="${3:?}"
+	shift 3
+	curl -sS --get --data-urlencode "u=${u}" --data-urlencode "p=${p}" \
+		--data-urlencode "v=1.15.0" --data-urlencode "c=krate" --data-urlencode "f=json" \
+		"$@" "${_airsonic_rest}/${method}"
+}
+_ok() { grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"${1:-}"; }
+
+_secure() {
+	local default_port base resp scramble r
+	local -a roles=()
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	: "${username:?}"
+	: "${user_password:?}"
+	base="http://127.0.0.1:${default_port}${url_base%/}"
+	_airsonic_rest="${base}/rest"
+	zenfw::request::wait::ping "${base}/" 180 2000 true
+	for r in admin settings stream download upload coverArt comment podcast share jukebox; do
+		roles+=(--data-urlencode "${r}Role=true")
+	done
+
+	resp="$(_rest ping.view "${username}" "${user_password}" 2>/dev/null || true)"
+	if ! _ok "${resp}"; then
+		if [[ "${username}" == "admin" ]]; then
+			resp="$(_rest changePassword.view admin admin --data-urlencode "username=admin" --data-urlencode "password=${user_password}")"
+		else
+			resp="$(_rest createUser.view admin admin --data-urlencode "username=${username}" \
+				--data-urlencode "password=${user_password}" --data-urlencode "email=${username}@localhost" "${roles[@]}" || true)"
+		fi
+		_ok "${resp}" || {
+			printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.create_update_failed" "${app_name}" "${username}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+			return 1
+		}
+	fi
+
+	if [[ "${username}" != "admin" ]]; then
+		# Promote via updateUser (createUser alone can omit ADMIN → 403 on /userSettings*).
+		if _ok "$(_rest ping.view admin admin 2>/dev/null || true)"; then
+			resp="$(_rest updateUser.view admin admin --data-urlencode "username=${username}" \
+				--data-urlencode "password=${user_password}" --data-urlencode "email=${username}@localhost" "${roles[@]}")"
+			_ok "${resp}" || {
+				printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.grant_admin_failed" "${app_name}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+				return 1
+			}
+			scramble="$(openssl rand -hex 24)"
+			resp="$(_rest changePassword.view admin admin --data-urlencode "username=admin" --data-urlencode "password=${scramble}")"
+			_ok "${resp}" || {
+				printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.scramble_admin_failed" "${app_name}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+				return 1
+			}
+		else
+			resp="$(_rest updateUser.view "${username}" "${user_password}" --data-urlencode "username=${username}" \
+				--data-urlencode "password=${user_password}" --data-urlencode "email=${username}@localhost" "${roles[@]}")"
+			_ok "${resp}" || {
+				printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.cannot_promote_wipe" "${app_name}" "${username}" "${data_dir}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+				return 1
+			}
+		fi
+	fi
+
+	resp="$(_rest getUser.view "${username}" "${user_password}" --data-urlencode "username=${username}" 2>/dev/null || true)"
+	_ok "${resp}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.auth_failed" "${app_name}" "${username}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	grep -qiE '"adminRole"[[:space:]]*:[[:space:]]*true' <<<"${resp}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.airsonic.is_not_admin" "${app_name}" "${username}" "${resp}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	local detected_ver
+	detected_ver="$(sed -n 's/.*"serverVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"${resp}" | head -1)"
+	app::version::set "${detected_ver:-unknown}"
+	zenfw::vault::save "${username}.${app_name}" "${user_password}" application
+	if [[ "${username}" != "admin" ]]; then
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.hint.airsonic.delete_factory_admin" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')"
+	fi
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	mkdir -p "${install_dir}"
+	app::release::fetch_file "$(app::cfg install.release.asset)" "${install_dir}/airsonic.war"
+	zenfw::service::manage restart "${service_unit}"
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
