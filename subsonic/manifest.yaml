@@ -1,0 +1,89 @@
+id: subsonic
+multi_user: true
+proxy:
+  mode: default
+  portal_auth: true
+runtime:
+  kind: systemd
+  service_template: subsonic@.service
+dependencies:
+  apt:
+    common:
+      packages: curl ca-certificates zip python3
+install:
+  source: official
+  release:
+    base: https://s3-eu-west-1.amazonaws.com/subsonic-public/download/
+    asset: subsonic-6.1.6-standalone.tar.gz
+    java:
+      repo: adoptium/temurin8-binaries
+      asset: OpenJDK8U-jre_x64_linux_hotspot
+  layout:
+    backup_dir: /home/%i/.krate/backups/subsonic
+    data_dir: /home/%i/.config/subsonic
+    install_dir: /opt/%i/subsonic
+    temp_dir: /home/%i/.tmp/subsonic
+  executable:
+    - /opt/%i/subsonic/subsonic.sh
+    - /opt/%i/subsonic/jre/bin/java
+systemd:
+  unit:
+    TimeoutStopSec: 60
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/subsonic
+    BindPaths: /home/%i/.tmp/subsonic/jetty:/home/%i/.config/subsonic/jetty
+  environment:
+    file:
+      path: /home/%i/.krate/applications/subsonic.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/subsonic
+        HOME: /home/%i
+        SUBSONIC_HOME: /home/%i/.config/subsonic
+        SUBSONIC_HOST: "127.0.0.1"
+        JAVA_HOME: /opt/%i/subsonic/jre
+        JAVA: /opt/%i/subsonic/jre/bin/java
+        SUBSONIC_PORT: "{default_port}"
+        SUBSONIC_CONTEXT_PATH: "{url_base}"
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/subsonic/jetty
+      - /home/%i/.config/subsonic/jetty
+      - /home/%i/medias/libraries/music
+    start:
+      - /opt/%i/subsonic/subsonic.sh
+      - --home=/home/%i/.config/subsonic
+      - --host=127.0.0.1
+      - --port=${SUBSONIC_PORT}
+      - --context-path=${SUBSONIC_CONTEXT_PATH}
+files:
+  service: /etc/systemd/system/subsonic@.service
+  config:
+    - /home/%i/.krate/applications/subsonic.env
+  proxy:
+    - /etc/caddy/softwares/%i.subsonic.caddy
+  binary:
+    - /opt/%i/subsonic/subsonic.sh
+    - /opt/%i/subsonic/subsonic-booter-jar-with-dependencies.jar
+    - /opt/%i/subsonic/jre/bin/java
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/subsonic
+      - /home/%i/.tmp/subsonic
+      - /home/%i/medias/libraries/music
+      - /home/%i/.krate/backups/subsonic
+      - /home/%i/.krate/applications
+    read_only:
+      - /opt/%i/subsonic
+version:
+  probes:
+    - type: file
+      path: "{data_dir}/VERSION"
