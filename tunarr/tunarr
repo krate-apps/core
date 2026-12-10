@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/tunarr/tunarr
+# @project KRATE
+# @description Tunarr — linux-x64 tarball (rename binary, keep meilisearch) + ffmpeg + Caddy.
+set -euo pipefail
+
+_add() {
+	_fetch_package
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port
+	mkdir -p "${data_dir}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	mkdir -p "$(dirname "${env_file}")"
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	zenfw::fs::env::set "${env_file}" "TUNARR_BIND_ADDR" "127.0.0.1"
+	zenfw::fs::env::set "${env_file}" "TUNARR_SERVER_PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "TUNARR_SERVER_TRUST_PROXY" "true"
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_fetch_package
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_fetch_package() {
+	local tmpdir bin
+	tmpdir="$(mktemp -d)"
+	app::release::get "${tmpdir}"
+	mkdir -p "${install_dir}"
+	# Flat tarball: tunarr-v*-linux-x64 + meilisearch (or nested dir with same).
+	if [[ -f "${tmpdir}/meilisearch" ]]; then
+		zenfw::fs::move "${tmpdir}/meilisearch" "${install_dir}/meilisearch"
+	else
+		bin="$(find "${tmpdir}" -type f -name meilisearch -print -quit 2>/dev/null || true)"
+		[[ -n "${bin}" ]] && zenfw::fs::move "${bin}" "${install_dir}/meilisearch"
+	fi
+	if [[ -f "${tmpdir}/tunarr" ]]; then
+		bin="${tmpdir}/tunarr"
+	else
+		bin="$(find "${tmpdir}" -type f -name 'tunarr-*-linux-x64' -print -quit 2>/dev/null || true)"
+		[[ -n "${bin}" ]] || bin="$(find "${tmpdir}" -type f -name 'tunarr*' ! -name '*.tar.gz' ! -name '*.exe' ! -name 'meilisearch' -print -quit 2>/dev/null || true)"
+	fi
+	[[ -n "${bin}" && -f "${bin}" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.tunarr.tunarr_binary_missing_after_extract" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		rm -rf "${tmpdir}"
+		return 1
+	}
+	zenfw::fs::move "${bin}" "${install_dir}/tunarr"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/tunarr" "${username}" "${username}"
+	[[ -e "${install_dir}/meilisearch" ]] && zenfw::permission::exec_exec::set "${install_dir}/meilisearch" "${username}" "${username}"
+	rm -rf "${tmpdir}"
+}
+
+# Probe must not read the ELF binary as a version string (breaks SQL insert).

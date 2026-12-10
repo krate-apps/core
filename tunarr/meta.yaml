@@ -1,0 +1,12 @@
+id: tunarr
+name: Tunarr
+description: "Create live TV channels from your Plex/Jellyfin libraries."
+links:
+  homepage: https://tunarr.com/
+  documentation: https://tunarr.com/docs
+  source: https://github.com/chrisbenincasa/tunarr
+  krate_docs: https://runkrate.com/docs/software/community/tunarr
+tier: pro
+category: streaming
+install_mode: local
+ui_options:
