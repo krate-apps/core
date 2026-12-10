@@ -1,0 +1,22 @@
+id: stremio
+name: Stremio
+description: "Stremio streaming server (server.js) for remote clients — ffmpeg transcoding on loopback behind Caddy."
+links:
+  homepage: https://www.stremio.com/
+  documentation: https://github.com/Stremio/server-docker
+  source: https://github.com/Stremio/server-docker
+  krate_docs: https://runkrate.com/docs/software/community/stremio
+tier: free
+category: streaming
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
+  subdomain:
+    enabled: true
+    label: app.subdomain
