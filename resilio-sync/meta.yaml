@@ -1,0 +1,12 @@
+id: resilio-sync
+name: Resilio Sync
+description: "Peer-to-peer file sync with a web UI."
+links:
+  homepage: https://www.resilio.com/individuals/
+  documentation: https://docs.linuxserver.io/images/docker-resilio-sync/
+  source: https://github.com/linuxserver/docker-resilio-sync
+  krate_docs: https://runkrate.com/docs/software/community/resilio-sync
+tier: pro
+category: cloud
+install_mode: local
+ui_options:

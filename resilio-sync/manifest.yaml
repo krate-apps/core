@@ -1,0 +1,80 @@
+id: resilio-sync
+multi_user: true
+proxy:
+  mode: strip_prefix
+  portal_auth: true
+  rewrite_location: true
+runtime:
+  kind: systemd
+  service_template: resilio-sync@.service
+dependencies:
+  apt:
+    common:
+      packages: curl ca-certificates gnupg
+install:
+  source: official
+  release:
+    base: https://download-cdn.resilio.com/stable/linux/x64/
+    asset: resilio-sync_x64.tar.gz
+  layout:
+    backup_dir: /home/%i/.krate/backups/resilio-sync
+    data_dir: /home/%i/.config/resilio-sync
+    install_dir: /opt/%i/resilio-sync
+    temp_dir: /home/%i/.tmp/resilio-sync
+  executable:
+    - /opt/%i/resilio-sync/rslsync
+systemd:
+  unit:
+    TimeoutStopSec: 30
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /home/%i/.config/resilio-sync
+  environment:
+    file:
+      path: /home/%i/.krate/applications/resilio-sync.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/resilio-sync
+        HOME: /home/%i
+        RESILIO_WEBUI_PORT: "{default_port}"
+        RESILIO_CONFIG: /home/%i/.config/resilio-sync/sync.conf
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/resilio-sync
+      - /home/%i/.config/resilio-sync
+      - /home/%i/medias/resilio-sync/sync
+      - /home/%i/medias/resilio-sync/downloads
+    start:
+      - /opt/%i/resilio-sync/rslsync
+      - --nodaemon
+      - --config
+      - /home/%i/.config/resilio-sync/sync.conf
+files:
+  service: /etc/systemd/system/resilio-sync@.service
+  config:
+    - /home/%i/.krate/applications/resilio-sync.env
+    - /home/%i/.config/resilio-sync/sync.conf
+  proxy:
+    - /etc/caddy/softwares/%i.resilio-sync.caddy
+  binary:
+    - /opt/%i/resilio-sync/rslsync
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/resilio-sync
+      - /home/%i/.tmp/resilio-sync
+      - /home/%i/.krate/backups/resilio-sync
+      - /home/%i/.krate/applications
+      - /home/%i/medias/resilio-sync
+    read_only:
+      - /opt/%i/resilio-sync
+version:
+  probes:
+    - type: file
+      path: "{data_dir}/VERSION"
