@@ -1,0 +1,22 @@
+id: shelfmark
+name: Shelfmark
+description: "Self-hosted ebook and audiobook search, request and download hub."
+links:
+  homepage: https://github.com/calibrain/shelfmark
+  documentation: https://github.com/calibrain/shelfmark/tree/main/docs
+  source: https://github.com/calibrain/shelfmark
+  krate_docs: https://runkrate.com/docs/software/community/shelfmark
+tier: pro
+category: media
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
+  subdomain:
+    enabled: false
+    label: app.subdomain

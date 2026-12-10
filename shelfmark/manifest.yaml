@@ -1,0 +1,99 @@
+id: shelfmark
+multi_user: true
+proxy:
+  portal_auth: true
+runtime:
+  kind: systemd
+  service_template: shelfmark@.service
+dependencies:
+  apt:
+    common:
+      packages: >-
+        git curl ca-certificates build-essential
+        libffi-dev python3-dev ffmpeg unrar-free
+install:
+  release:
+    branches:
+      main: release
+      beta: prerelease
+  layout:
+    backup_dir: /home/%i/.krate/backups/shelfmark
+    data_dir: /home/%i/.config/shelfmark
+    install_dir: /opt/%i/shelfmark
+    temp_dir: /home/%i/.tmp/shelfmark
+  executable:
+    - /opt/%i/shelfmark/.venv/bin/gunicorn
+systemd:
+  unit:
+    TimeoutStopSec: 120
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /opt/%i/shelfmark
+  environment:
+    file:
+      path: /home/%i/.krate/applications/shelfmark.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/shelfmark
+        HOME: /home/%i
+        PYTHONUNBUFFERED: "1"
+        PYTHONDONTWRITEBYTECODE: "1"
+        PYTHONPATH: /opt/%i/shelfmark
+        PATH: /opt/%i/shelfmark/.venv/bin:/usr/local/bin:/usr/bin:/bin
+        CONFIG_DIR: /home/%i/.config/shelfmark
+        LOG_ROOT: /home/%i/.config/shelfmark/logs
+        TMP_DIR: /home/%i/.tmp/shelfmark
+        INGEST_DIR: /home/%i/medias/libraries/books
+        FLASK_HOST: 127.0.0.1
+        FLASK_PORT: "{default_port}"
+        GUNICORN_CMD_ARGS: "--log-level info --access-logfile - --error-logfile - --worker-class geventwebsocket.gunicorn.workers.GeventWebSocketWorker --workers 1 --timeout 300 --bind 127.0.0.1:{default_port}"
+        URL_BASE: "{url_base}"
+        ENABLE_LOGGING: "true"
+        DOCKERMODE: "false"
+        ONBOARDING: "true"
+        USING_EXTERNAL_BYPASSER: "true"
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/shelfmark/seleniumbase/downloaded_files
+      - /home/%i/.tmp/shelfmark/seleniumbase/archived_files
+      - /home/%i/.config/shelfmark/logs
+      - /home/%i/medias/libraries/books
+      - /home/%i/.cache/uv
+      - /home/%i/.local/share/uv
+    start:
+      - /opt/%i/shelfmark/.venv/bin/gunicorn
+      - shelfmark.main:app
+files:
+  service: /etc/systemd/system/shelfmark@.service
+  config:
+    - /home/%i/.krate/applications/shelfmark.env
+    - /home/%i/.config/shelfmark
+  database:
+    - /home/%i/.config/shelfmark/users.db
+  proxy:
+    - /etc/caddy/softwares/%i.shelfmark.caddy
+  binary:
+    - /opt/%i/shelfmark/.venv/bin/gunicorn
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/shelfmark
+      - /home/%i/.tmp/shelfmark
+      - /home/%i/medias/libraries/books
+      - /home/%i/.cache/uv
+      - /home/%i/.local/share/uv
+      - /home/%i/.krate/backups/shelfmark
+      - /home/%i/.krate/applications
+      - /opt/%i/shelfmark/.venv
+    read_only:
+      - /opt/%i/shelfmark
+version:
+  probes:
+    - type: file
+      path: "{data_dir}/VERSION"

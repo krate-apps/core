@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/shelfmark/shelfmark
+# @project KRATE
+# @description Shelfmark — stable source release, Python 3.14 uv runtime and Vite frontend.
+set -euo pipefail
+
+readonly _PYTHON_VERSION="3.14"
+readonly _NODE_VERSION="24"
+
+_add() {
+	zenfw::workspace::uv::install
+	_provision
+	_config
+}
+
+_config() {
+	local default_port base runtime_tmp
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	base="${url_base%/}"
+	[[ "${base}" == "/" ]] && base=""
+	runtime_tmp="/home/${username}/.tmp/shelfmark"
+
+	mkdir -p \
+		"${data_dir}" \
+		"${data_dir}/logs" \
+		"${runtime_tmp}/seleniumbase/downloaded_files" \
+		"${runtime_tmp}/seleniumbase/archived_files" \
+		"/home/${username}/medias/libraries/books" \
+		"$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${runtime_tmp}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "/home/${username}/medias/libraries/books" "${username}" "${username}"
+
+	zenfw::fs::env::set "${env_file}" "CONFIG_DIR" "${data_dir}"
+	zenfw::fs::env::set "${env_file}" "LOG_ROOT" "${data_dir}/logs"
+	zenfw::fs::env::set "${env_file}" "TMP_DIR" "${runtime_tmp}"
+	zenfw::fs::env::set "${env_file}" "INGEST_DIR" "/home/${username}/medias/libraries/books"
+	zenfw::fs::env::set "${env_file}" "FLASK_HOST" "127.0.0.1"
+	zenfw::fs::env::set "${env_file}" "FLASK_PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "GUNICORN_CMD_ARGS" \
+		"--log-level info --access-logfile - --error-logfile - --worker-class geventwebsocket.gunicorn.workers.GeventWebSocketWorker --workers 1 --timeout 300 --bind 127.0.0.1:${default_port}"
+	zenfw::fs::env::set "${env_file}" "URL_BASE" "${base}"
+	zenfw::fs::env::set "${env_file}" "ENABLE_LOGGING" "true"
+	zenfw::fs::env::set "${env_file}" "DOCKERMODE" "false"
+	zenfw::fs::env::set "${env_file}" "ONBOARDING" "true"
+	# The lite runtime avoids Shelfmark's tightly pinned Chromium stack.
+	# FlareSolverr can be configured from Shelfmark's Advanced settings when needed.
+	zenfw::fs::env::set "${env_file}" "USING_EXTERNAL_BYPASSER" "true"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::generate "${app_name}" false false
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_provision
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_fetch_source() {
+	# Clone only: GitHub source tarball burns the unauthenticated API quota.
+	local ref ver
+	ref="$(app::update_branch)"
+	zenfw::git::clone "${app_repo}" "${install_dir}" "${ref}" ||
+		zenfw::git::clone "${app_repo}" "${install_dir}" || return 1
+	ver="$(git -C "${install_dir}" describe --tags --abbrev=0 2>/dev/null || true)"
+	app::write_version "${ver}" || true
+}
+
+_provision() {
+	local build_env frontend_dir
+	frontend_dir="${install_dir}/src/frontend"
+
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	_fetch_source
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	printf '%s\n' "${_PYTHON_VERSION}" >"${install_dir}/.python-version"
+	zenfw::workspace::pnpm::prepare "${username}"
+
+	printf '%s\n' \
+		"$(zenfw::intl::trans "lifecycle.hint.shelfmark.build_wait" "${url_base}" 2>/dev/null | awk 'NR==1{print; exit}')"
+
+	if ! zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"curl -LsSf https://astral.sh/uv/install.sh -o .uv-install.sh && \
+		env UV_INSTALL_DIR='${install_dir}/.uv-bin' UV_NO_MODIFY_PATH=1 sh .uv-install.sh && \
+		rm -f .uv-install.sh && \
+		'${install_dir}/.uv-bin/uv' python install '${_PYTHON_VERSION}' && \
+		UV_PYTHON='${_PYTHON_VERSION}' '${install_dir}/.uv-bin/uv' sync --frozen --no-dev"; then
+		printf '%s\n' \
+			"$(zenfw::intl::trans "lifecycle.error.shelfmark.python_provision_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	fi
+
+	cat >"${frontend_dir}/.npmrc" <<EOF
+engine-strict=false
+strict-dep-builds=false
+block-exotic-subdeps=false
+use-node-version=${_NODE_VERSION}
+manage-package-manager-versions=true
+fund=false
+audit=false
+EOF
+	zenfw::permission::read_exec::set "${frontend_dir}/.npmrc" "${username}" "${username}"
+	build_env="PNPM_HOME=/home/${username}/.local/share/pnpm CI=true HUSKY=0"
+	if ! zenfw::workspace::node::build "${frontend_dir}" "${username}" build "${build_env}"; then
+		printf '%s\n' \
+			"$(zenfw::intl::trans "lifecycle.error.shelfmark.frontend_build_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	fi
+	rm -rf "${install_dir}/frontend-dist"
+	zenfw::fs::copy "${frontend_dir}/dist" "${install_dir}/frontend-dist"
+
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
