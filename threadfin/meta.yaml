@@ -1,0 +1,12 @@
+id: threadfin
+name: Threadfin
+description: "IPTV proxy and EPG toolkit (xTeVe successor)."
+links:
+  homepage: https://github.com/Threadfin/Threadfin
+  documentation: https://github.com/Threadfin/Threadfin#readme
+  source: https://github.com/Threadfin/Threadfin
+  krate_docs: https://runkrate.com/docs/software/community/threadfin
+tier: pro
+category: streaming
+install_mode: local
+ui_options:

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/threadfin/threadfin
+# @project KRATE
+# @description Threadfin — GitHub release binary (IPTV/EPG) + Caddy proxy; optional ffmpeg.
+set -euo pipefail
+
+_add() {
+	# Drop handler-written stubs from failed installs; Threadfin must create settings.json.
+	rm -f "${data_dir}/settings.json"
+	asset="$(app::cfg install.release.asset)"
+	[[ -n "${asset}" ]] || asset="Threadfin_linux_amd64"
+	mkdir -p "${install_dir}"
+	app::release::install_file "${asset}" "${install_dir}/Threadfin"
+	[[ -e "${install_dir}/Threadfin" ]] && zenfw::permission::exec_exec::set "${install_dir}/Threadfin" "${username}" "${username}"
+	_config
+}
+
+_config() {
+	local default_port
+	zenfw::service::manage stop "${service_unit}" 2>/dev/null || true
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	[[ -e "${install_dir}/Threadfin" ]] && zenfw::permission::exec_exec::set "${install_dir}/Threadfin" "${username}" "${username}"
+	test -x "${install_dir}/Threadfin"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::generate "${app_name}" false false
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	[[ -e "${install_dir}/Threadfin" ]] && zenfw::permission::exec_exec::set "${install_dir}/Threadfin" "${username}" "${username}"
+	if ! zenfw::service::manage start "${service_unit}"; then
+		_diagnose "${default_port}"
+		return 1
+	fi
+	_wait_settings
+	zenfw::service::manage stop "${service_unit}"
+	_patch_settings "${default_port}"
+	[[ -e "${install_dir}/Threadfin" ]] && zenfw::permission::exec_exec::set "${install_dir}/Threadfin" "${username}" "${username}"
+	if ! zenfw::service::manage start "${service_unit}"; then
+		_diagnose "${default_port}"
+		return 1
+	fi
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	asset="$(app::cfg install.release.asset)"
+	[[ -n "${asset}" ]] || asset="Threadfin_linux_amd64"
+	mkdir -p "${install_dir}"
+	app::release::install_file "${asset}" "${install_dir}/Threadfin"
+	[[ -e "${install_dir}/Threadfin" ]] && zenfw::permission::exec_exec::set "${install_dir}/Threadfin" "${username}" "${username}"
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_wait_settings() {
+	local i
+	for i in $(seq 1 40); do
+		[[ -s "${data_dir}/settings.json" ]] && return 0
+		sleep 0.5
+	done
+	printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.threadfin.settings_json_was_not_created" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+	return 1
+}
+
+_diagnose() {
+	local default_port="${1:?}"
+	printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.threadfin.unit_is_not_active" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+	zenfw::service::manage status "${service_unit}" >/dev/null 2>&1 || true
+	journalctl -u "${service_unit}" -n 80 --no-pager >&2 || true
+	printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.threadfin.foreground_probe_8s" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+	timeout 8s zenfw::workspace::user::run "${username}" "${data_dir}" \
+		"TMPDIR='/home/${username}/.tmp/threadfin' '${install_dir}/Threadfin' -port '${default_port}' -bind 127.0.0.1 -config '${data_dir}'" >&2 || true
+}
+
+# Only touch bind/port after Threadfin has written its own settings.json.
+_patch_settings() {
+	local default_port settings
+	default_port="${1:?}"
+	settings="${data_dir}/settings.json"
+	[[ -f "${settings}" ]] || return 1
+	python3 - "${settings}" "${default_port}" <<'PY'
+import json
+import sys
+
+path, port = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("settings.json is not an object")
+data["bindIpAddress"] = "127.0.0.1"
+data["port"] = str(port)
+data["ssdp"] = False
+data["ThreadfinAutoUpdate"] = False
+if not data.get("ffmpeg.path"):
+    data["ffmpeg.path"] = "/usr/bin/ffmpeg"
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+	zenfw::permission::read_exec::set "${settings}" "${username}" "${username}"
+}
+
+# Upstream ships a raw ELF (not an archive). Use fetch_file (no extract).
+
