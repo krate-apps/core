@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/kometa/kometa
+# @project KRATE
+# @description Kometa — GitHub release source (main) or git develop (beta); uv venv CLI runner.
+set -euo pipefail
+
+_add() {
+	zenfw::workspace::uv::install
+	if [[ "$(app::update_branch)" == "release" ]]; then
+		app::release::get "${install_dir}" "${app_repo}" source
+	else
+		rm -rf "${install_dir:?}" 2>/dev/null || true
+		zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	fi
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" true false
+	_config
+}
+
+_config() {
+	local config_file template_file
+	mkdir -p "${data_dir}/config" "$(dirname "${env_file}")"
+	config_file="${data_dir}/config/config.yml"
+	template_file="${install_dir}/config/config.yml.template"
+	if [[ ! -f "${config_file}" ]]; then
+		if [[ -f "${template_file}" ]]; then
+			zenfw::fs::copy "${template_file}" "${config_file}"
+		else
+			cat >"${config_file}" <<'EOF'
+# Kometa — edit libraries / plex / tmdb before enabling the service.
+# Docs: https://kometa.wiki/
+libraries: {}
+EOF
+		fi
+	fi
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	zenfw::fs::env::set "${env_file}" "KOMETA_CONFIG" "${config_file}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	# No web UI / no Caddy. Start after config exists (user must fill Plex/etc.).
+	zenfw::service::manage start "${service_unit}" 2>/dev/null || \
+		zenfw::service::manage restart "${service_unit}" 2>/dev/null || true
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	if [[ "$(app::update_branch)" == "release" ]]; then
+		app::release::get "${install_dir}" "${app_repo}" source
+	else
+		rm -rf "${install_dir:?}" 2>/dev/null || true
+		zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	fi
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_provision_runtime() {
+	# serializd-py is a git+ URL — install via uv pip, not venv::create (host pip + opaque errors).
+	zenfw::status::info "uv venv + pip"
+	printf '3.12\n' >"${install_dir}/.python-version"
+	if [[ -f "${install_dir}/requirements.txt" ]]; then
+		zenfw::workspace::user::run "${username}" "${install_dir}" \
+			"UV_PYTHON=3.12 uv venv --clear --python 3.12 .venv && uv pip install -r requirements.txt" || \
+			zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.uv_sync_failed_in" "${app_name}" "${install_dir}")"
+	elif [[ -f "${install_dir}/uv.lock" ]]; then
+		zenfw::workspace::user::run "${username}" "${install_dir}" "UV_PYTHON=3.12 uv sync --frozen" || \
+			zenfw::workspace::user::run "${username}" "${install_dir}" "UV_PYTHON=3.12 uv sync" || \
+			zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.uv_sync_failed_in" "${app_name}" "${install_dir}")"
+	elif [[ -f "${install_dir}/pyproject.toml" ]]; then
+		zenfw::workspace::user::run "${username}" "${install_dir}" "UV_PYTHON=3.12 uv sync" || \
+			zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.shared.uv_sync_failed_in" "${app_name}" "${install_dir}")"
+	else
+		zenfw::status::error "$(zenfw::intl::trans "lifecycle.error.kometa.no_requirements_txt_pyproject_toml_in" "${app_name}" "${install_dir}")"
+	fi
+	test -f "${install_dir}/kometa.py"
+	test -x "${install_dir}/.venv/bin/python"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
