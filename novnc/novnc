@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/novnc/novnc
+# @project KRATE
+# @description noVNC — GitHub release (main) or git master (beta); TigerVNC + websockify remain apt deps.
+set -euo pipefail
+
+_add() {
+	zenfw::dependency::apt::install_inline "websockify" "tigervnc-standalone-server" "git" || true
+	zenfw::verify::command websockify || zenfw::verify::command websockify3 || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.novnc.websockify_binary_missing_after_apt_install" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::verify::command Xvnc || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.novnc.xvnc_binary_missing_after_apt_install" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	if [[ "$(app::update_branch)" == "release" ]]; then
+		app::release::get "${install_dir}" "${app_repo}" source
+	else
+		rm -rf "${install_dir:?}" 2>/dev/null || true
+		zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	fi
+	[[ -f "${install_dir}/vnc.html" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.novnc.vnc_html_missing_after_install" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	_write_run
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port vnc_port access_path
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	# Localhost-only RFB port (not proxied). Prefixed to stay clear of KRATE HTTP ports.
+	vnc_port="1${default_port}"
+	access_path="${url_base:-}"
+	[[ -n "${access_path}" && "${access_path}" != "/" ]] || access_path="/${username}/${app_name}"
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "VNC_PORT" "${vnc_port}"
+	zenfw::fs::env::set "${env_file}" "VNC_GEOMETRY" "1280x720"
+	zenfw::fs::env::set "${env_file}" "NOVNC_WEB" "${install_dir}"
+	zenfw::fs::env::set "${env_file}" "URL_BASE" "${access_path}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	_write_run
+	# SecurityTypes None is intentional: Xvnc binds localhost only; browser path is Caddy → websockify.
+	# Optional desktop (xfce4) is omitted to keep the image light — empty X session is fine for noVNC.
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${access_path}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	zenfw::dependency::apt::install_inline "websockify" "tigervnc-standalone-server" "git" || true
+	if [[ "$(app::update_branch)" == "release" ]]; then
+		app::release::get "${install_dir}" "${app_repo}" source
+	else
+		rm -rf "${install_dir:?}" 2>/dev/null || true
+		zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	fi
+	[[ -f "${install_dir}/vnc.html" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.novnc.vnc_html_missing_after_install" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_write_run() {
+	cat >"${install_dir}/novnc-run" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+port="${PORT:?}"
+vnc_port="${VNC_PORT:?}"
+geometry="${VNC_GEOMETRY:-1280x720}"
+web="${NOVNC_WEB:?}"
+ws_bin="$(command -v websockify || command -v websockify3 || true)"
+[[ -n "${ws_bin}" ]] || { echo "websockify not found" >&2; exit 1; }
+xvnc_bin="$(command -v Xvnc || true)"
+[[ -n "${xvnc_bin}" ]] || { echo "Xvnc not found" >&2; exit 1; }
+[[ -d "${web}" ]] || { echo "noVNC web root missing: ${web}" >&2; exit 1; }
+
+cleanup() {
+	local pids
+	pids="$(jobs -p 2>/dev/null || true)"
+	[[ -n "${pids}" ]] && kill ${pids} 2>/dev/null || true
+	wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# Localhost-only VNC. SecurityTypes None is intentional: RFB binds 127.0.0.1 only;
+# the browser reaches the session via Caddy → websockify on PORT. Empty X is OK
+# (optional apt xfce4 can be added later for a full desktop).
+"${xvnc_bin}" \
+	-rfbport "${vnc_port}" \
+	-geometry "${geometry}" \
+	-depth 24 \
+	-SecurityTypes None \
+	-localhost \
+	-AlwaysShared \
+	-desktop "KRATE noVNC" \
+	&
+sleep 1
+exec "${ws_bin}" --web="${web}" "127.0.0.1:${port}" "127.0.0.1:${vnc_port}"
+EOF
+	# vnc.html is the UI entry; websockify serves "/" from --web.
+	[[ -f "${install_dir}/vnc.html" ]] && ln -sfn vnc.html "${install_dir}/index.html"
+	# read_exec on the tree is 644 files — re-apply +x on the runner last.
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/novnc-run" "${username}" "${username}"
+}
