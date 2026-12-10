@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/prefetcharr/prefetcharr
+# @project KRATE
+# @description Prefetcharr — cargo install from git; TOML config; daemon, no web UI / no proxy.
+set -euo pipefail
+
+_add() {
+	zenfw::dependency::apt::install_inline "curl ca-certificates build-essential pkg-config" || true
+	_ensure_rustup
+	_cargo_install
+	zenfw::service::generate "${app_name}" true false
+	_config
+}
+
+_config() {
+	local config_file
+	mkdir -p "${data_dir}/log" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	config_file="${data_dir}/config.toml"
+	if [[ ! -f "${config_file}" ]]; then
+		cat >"${config_file}" <<EOF
+interval = 900
+log_dir = "${data_dir}/log"
+log_level = "Info"
+prefetch_num = 2
+request_seasons = true
+append_to_queue = false
+connection_retries = 6
+
+[media_server]
+type = "Jellyfin"
+url = "http://127.0.0.1:8096"
+api_key = ""
+
+[sonarr]
+url = "http://127.0.0.1:8989"
+api_key = ""
+EOF
+		_wire_servarr_hints "${config_file}" || true
+	fi
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_ensure_rustup
+	_cargo_install
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_ensure_rustup() {
+	local home cargo_home rustup_home init
+	home="/home/${username}"
+	cargo_home="${home}/.cargo"
+	rustup_home="${home}/.rustup"
+	# systemd mkdir as root leaves these unwritable; rustup then exits 0 without cargo.
+	mkdir -p "${cargo_home}" "${rustup_home}" "${home}/.tmp"
+	zenfw::permission::read_exec::set "${cargo_home}" "${username}" "${username}" || true
+	zenfw::permission::read_exec::set "${rustup_home}" "${username}" "${username}" || true
+	zenfw::permission::read_exec::set "${home}/.tmp" "${username}" "${username}" || true
+	zenfw::workspace::cargo::ensure "${username}" && return 0
+	# Prefetcharr needs Rust 1.88+ (edition 2024); distro cargo is too old.
+	init="${home}/.tmp/rustup-init.sh"
+	curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "${init}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.prefetcharr.cargo_rustup_ensure_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::permission::exec_exec::set "${init}" "${username}" "${username}"
+	zenfw::workspace::user::run "${username}" "${home}" \
+		"export CARGO_HOME='${cargo_home}' RUSTUP_HOME='${rustup_home}' TMPDIR='${home}/.tmp' PATH='${cargo_home}/bin:\$PATH'; \
+		sh '${init}' -y --default-toolchain stable --no-modify-path; \
+		command -v rustup >/dev/null && rustup default stable; true" || true
+	rm -f "${init}"
+	[[ -x "${cargo_home}/bin/cargo" ]] && return 0
+	printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.prefetcharr.cargo_rustup_ensure_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+	return 1
+}
+
+_cargo_install() {
+	local repo branch
+	repo="${app_repo:-https://github.com/p-hueber/prefetcharr}"
+	[[ "${repo}" == http* ]] || repo="https://github.com/${repo}"
+	branch="$(app::update_branch)"
+	mkdir -p "${install_dir}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	if zenfw::workspace::cargo::install_git "${username}" "${repo}" "${install_dir}" "${branch}"; then
+		:
+	else
+		local src path_prefix cargo_bin
+		src="/home/${username}/.tmp/${app_name}/src"
+		path_prefix="/home/${username}/.cargo/bin"
+		cargo_bin="${path_prefix}/cargo"
+		[[ -x "${cargo_bin}" ]] || cargo_bin="$(command -v cargo)"
+		rm -rf "${src}"
+		mkdir -p "${src}"
+		zenfw::git::clone "${repo}" "${src}" "$(app::update_branch)"
+		zenfw::permission::read_exec::set "${src}" "${username}" "${username}"
+		zenfw::workspace::user::run "${username}" "${src}" \
+			"export PATH='${path_prefix}:\$PATH' CARGO_HOME='/home/${username}/.cargo' RUSTUP_HOME='/home/${username}/.rustup'; \
+			'${cargo_bin}' build --release" || {
+			printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.prefetcharr.cargo_build_release_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+			return 1
+		}
+		mkdir -p "${install_dir}/bin"
+		install -m 0755 "${src}/target/release/prefetcharr" "${install_dir}/bin/prefetcharr"
+	fi
+	[[ -x "${install_dir}/bin/prefetcharr" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.prefetcharr.binary_missing_at_bin_prefetcharr" "${app_name}" "${install_dir}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	# Prefer Cargo.toml version when we just built from source (CLI --version is the primary probe).
+	if [[ -f "${src:-}/Cargo.toml" ]]; then
+		local cargo_ver
+		cargo_ver="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${src}/Cargo.toml" | head -n1 || true)"
+		[[ -n "${cargo_ver}" ]] && app::version::set "${cargo_ver}"
+	fi
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+}
+
+# Best-effort: fill Sonarr / Jellyfin API keys from sibling KRATE env files.
+_wire_servarr_hints() {
+	local config_file="${1:?}" sibling_env sonarr_key sonarr_port jelly_key jelly_port
+	[[ -f "${config_file}" ]] || return 0
+	sonarr_key="" sonarr_port="" jelly_key="" jelly_port="8096"
+	sibling_env="/home/${username}/.krate/applications/sonarr.env"
+	if [[ -f "${sibling_env}" ]]; then
+		sonarr_key="$(zenfw::fs::env::get "${sibling_env}" "SONARR__AUTH__APIKEY" || true)"
+		sonarr_port="$(zenfw::fs::env::get "${sibling_env}" "SONARR__SERVER__PORT" || true)"
+	fi
+	sibling_env="/home/${username}/.krate/applications/jellyfin.env"
+	if [[ -f "${sibling_env}" ]]; then
+		jelly_key="$(zenfw::fs::env::get "${sibling_env}" "JELLYFIN__APIKEY" || true)"
+		[[ -z "${jelly_key}" ]] && jelly_key="$(zenfw::fs::env::get "${sibling_env}" "JELLYFIN_API_KEY" || true)"
+		jelly_port="$(zenfw::fs::env::get "${sibling_env}" "JELLYFIN__PORT" || true)"
+		[[ -z "${jelly_port}" ]] && jelly_port="$(zenfw::fs::env::get "${sibling_env}" "JELLYFIN_PORT" || true)"
+		: "${jelly_port:=8096}"
+	fi
+	if [[ -n "${sonarr_port}" && -n "${sonarr_key}" ]]; then
+		sed -i "/^\[sonarr\]/,/^\[/{
+			s|url = \"http://127.0.0.1:8989\"|url = \"http://127.0.0.1:${sonarr_port}\"|
+			s|api_key = \"\"|api_key = \"${sonarr_key}\"|
+		}" "${config_file}" || true
+	fi
+	if [[ -n "${jelly_key}" ]]; then
+		sed -i "/^\[media_server\]/,/^\[/{
+			s|url = \"http://127.0.0.1:8096\"|url = \"http://127.0.0.1:${jelly_port}\"|
+			s|api_key = \"\"|api_key = \"${jelly_key}\"|
+		}" "${config_file}" || true
+	fi
+}

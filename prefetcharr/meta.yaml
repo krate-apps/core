@@ -1,0 +1,15 @@
+id: prefetcharr
+name: Prefetcharr
+description: "Prefetches the next Sonarr season while you watch on Jellyfin/Plex/Emby."
+links:
+  homepage: https://github.com/p-hueber/prefetcharr
+  documentation: https://github.com/p-hueber/prefetcharr#readme
+  source: https://github.com/p-hueber/prefetcharr
+  krate_docs: https://runkrate.com/docs/software/community/prefetcharr
+tier: pro
+category: automation
+install_mode: local
+ui_options:
+  subdomain:
+    enabled: false
+    label: app.subdomain
