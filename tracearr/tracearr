@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/tracearr/tracearr
+# @project KRATE
+# @description Tracearr — GitHub release (main) or git main (beta); pnpm monorepo; Redis + Postgres + Timescale.
+set -euo pipefail
+
+_add() {
+	rm -rf "${install_dir:?}"
+	mkdir -p "${install_dir}"
+	if [[ "$(app::update_branch)" == "release" ]]; then
+		app::release::get "${install_dir}" "${app_repo}" source
+	else
+		zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	fi
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision
+	_config
+	app::lifecycle::record_effective_branch
+}
+
+_config() {
+	local default_port db_name db_url secret_jwt secret_cookie
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	db_name="tracearr_${username}"
+	_ensure_db "${db_name}"
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	db_url="$(zenfw::fs::env::get "${env_file}" "DATABASE_URL" 2>/dev/null || true)"
+	[[ -n "${db_url}" ]] || db_url="postgres://${username}@/$(printf '%s' "${db_name}")?host=/var/run/postgresql"
+	secret_jwt="$(zenfw::fs::env::get "${env_file}" "JWT_SECRET" 2>/dev/null || true)"
+	[[ -n "${secret_jwt}" ]] || secret_jwt="$(openssl rand -hex 32)"
+	secret_cookie="$(zenfw::fs::env::get "${env_file}" "COOKIE_SECRET" 2>/dev/null || true)"
+	[[ -n "${secret_cookie}" ]] || secret_cookie="$(openssl rand -hex 32)"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::generate "${app_name}" false false
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "HOST" "127.0.0.1"
+	zenfw::fs::env::set "${env_file}" "NODE_ENV" "production"
+	zenfw::fs::env::set "${env_file}" "LOG_LEVEL" "info"
+	zenfw::fs::env::set "${env_file}" "TRUST_PROXY" "true"
+	zenfw::fs::env::set "${env_file}" "BASE_PATH" "${url_base}"
+	zenfw::fs::env::set "${env_file}" "CORS_ORIGIN" "*"
+	zenfw::fs::env::set "${env_file}" "REDIS_PREFIX" "tracearr_${username}:"
+	zenfw::fs::env::set "${env_file}" "DATABASE_URL" "${db_url}"
+	zenfw::fs::env::set "${env_file}" "REDIS_URL" \
+		"$(zenfw::fs::env::get "${env_file}" "REDIS_URL" 2>/dev/null || echo 'redis://127.0.0.1:6379')"
+	zenfw::fs::env::set "${env_file}" "JWT_SECRET" "${secret_jwt}"
+	zenfw::fs::env::set "${env_file}" "COOKIE_SECRET" "${secret_cookie}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/node_modules" "${username}" "${username}" || true
+	zenfw::permission::exec_exec::set "${install_dir}/apps/server/dist" "${username}" "${username}" || true
+	[[ -e "/home/${username}/.local/share/pnpm/bin/node" ]] && zenfw::permission::exec_exec::set "/home/${username}/.local/share/pnpm/bin/node" "${username}" "${username}"
+	zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"export PNPM_HOME=/home/${username}/.local/share/pnpm PATH=\"\${PNPM_HOME}/bin:\${PNPM_HOME}:\$PATH\" $(grep -E '^(DATABASE_URL|REDIS_URL|JWT_SECRET|COOKIE_SECRET)=' "${env_file}" | tr '\n' ' '); pnpm --filter @tracearr/server db:migrate" || true
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_add
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+# Lifecycle already installs manifest apt + timescaledb source. Here: role/db, preload, extension.
+_ensure_db() {
+	local db_name="${1:?}" major preload
+	zenfw::service::manage start redis-server 2>/dev/null || zenfw::service::manage start redis 2>/dev/null || true
+	zenfw::service::manage start postgresql || true
+	id -u postgres >/dev/null 2>&1 || return 0
+	su -s /bin/bash postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='${username}'\"" 2>/dev/null | grep -q 1 || \
+		su -s /bin/bash postgres -c "createuser -s '${username}'" 2>/dev/null || true
+	su -s /bin/bash postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${db_name}'\"" 2>/dev/null | grep -q 1 || \
+		su -s /bin/bash postgres -c "createdb -O '${username}' '${db_name}'" 2>/dev/null || true
+	su -s /bin/bash postgres -c "psql -d '${db_name}' -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm'" >/dev/null 2>&1 || true
+	su -s /bin/bash postgres -c "psql -d '${db_name}' -tAc \"SELECT 1 FROM pg_extension WHERE extname='timescaledb'\"" 2>/dev/null | grep -q 1 && return 0
+	major="$(su -s /bin/bash postgres -c "psql -tAc \"SHOW server_version\"" 2>/dev/null | awk '{print $1}')"
+	major="${major%%.*}"
+	[[ "${major}" =~ ^[0-9]+$ ]] || return 0
+	zenfw::dependency::apt::add_source timescaledb || true
+	zenfw::dependency::apt::update || true
+	zenfw::dependency::apt::install_inline "timescaledb-2-postgresql-${major}" || true
+	preload="$(su -s /bin/bash postgres -c "psql -tAc \"SHOW shared_preload_libraries\"" 2>/dev/null | tr -d '[:space:]')"
+	if [[ ",${preload}," != *",timescaledb,"* ]]; then
+		[[ -n "${preload}" ]] && preload="${preload},timescaledb" || preload="timescaledb"
+		su -s /bin/bash postgres -c "psql -c \"ALTER SYSTEM SET shared_preload_libraries = '${preload}'\"" >/dev/null || true
+		[[ -d "/etc/postgresql/${major}/main/conf.d" ]] && printf "timescaledb.license = 'timescale'\ntimescaledb.telemetry_level = 'off'\n" \
+			>"/etc/postgresql/${major}/main/conf.d/zz-krate-timescaledb.conf"
+		zenfw::service::manage restart postgresql || true
+	fi
+	su -s /bin/bash postgres -c "psql -d '${db_name}' -c 'CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE'" >/dev/null 2>&1 || true
+}
+
+_provision() {
+	rm -rf "${install_dir}/apps/mobile" "${install_dir}/apps/mobile-e2e"
+	sed -i '/"prepare"[[:space:]]*:[[:space:]]*"husky"/d' "${install_dir}/package.json" 2>/dev/null || true
+	sed -i '/^[[:space:]]*-[[:space:]]*"apps\/\*"/c\
+  - "apps/web"\
+  - "apps/server"' "${install_dir}/pnpm-workspace.yaml" 2>/dev/null || true
+	zenfw::fs::replace "${install_dir}/package.json" '"build": "turbo build"' \
+		'"build": "turbo build --concurrency=1 --filter=@tracearr/shared --filter=@tracearr/translations --filter=@tracearr/server --filter=@tracearr/web"' || true
+	cat >"${install_dir}/.npmrc" <<'EOF'
+engine-strict=false
+strict-dep-builds=false
+block-exotic-subdeps=false
+ignore-dep-scripts=false
+dangerouslyAllowAllBuilds=true
+use-node-version=22.22.1
+manage-package-manager-versions=true
+EOF
+	zenfw::workspace::pnpm::prepare "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::workspace::node::build "${install_dir}" "${username}" build \
+		"CI=true HUSKY=0 DO_NOT_TRACK=1 TURBO_REMOTE_CACHE_DISABLED=1 NODE_OPTIONS=--max-old-space-size=2048"
+	test -f "${install_dir}/apps/server/dist/index.js"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/node_modules" "${username}" "${username}" || true
+	zenfw::permission::exec_exec::set "${install_dir}/apps/server/dist" "${username}" "${username}" || true
+	[[ -e "/home/${username}/.local/share/pnpm/bin/node" ]] && zenfw::permission::exec_exec::set "/home/${username}/.local/share/pnpm/bin/node" "${username}" "${username}"
+}
