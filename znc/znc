@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/znc/znc
+# @project KRATE
+# @description ZNC — git master cmake build; per-user datadir + webadmin listener on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	_fetch_and_build
+	zenfw::service::generate "${app_name}" true false
+	_config
+	zenfw::vault::save "${username}.${app_name}" "${user_password}" application
+}
+
+_config() {
+	local default_port conf_dir conf_file uri_prefix
+	mkdir -p "${data_dir}/configs" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	conf_dir="${data_dir}/configs"
+	conf_file="${conf_dir}/znc.conf"
+	uri_prefix="${url_base}"
+	[[ "${uri_prefix}" == */ ]] || uri_prefix="${uri_prefix}/"
+	[[ "${uri_prefix}" == /* ]] || uri_prefix="/${uri_prefix}"
+	[[ "${uri_prefix}" == "/" ]] && uri_prefix="/"
+	if [[ ! -f "${conf_file}" ]]; then
+		_write_initial_conf "${conf_file}" "${default_port}" "${uri_prefix}"
+	else
+		_patch_listener "${conf_file}" "${default_port}" "${uri_prefix}"
+	fi
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::private::set "${conf_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_fetch_and_build
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_fetch_and_build() {
+	local src build work
+	work="${temp_dir:-}"
+	[[ -n "${work}" ]] || work="$(app::cfg install.layout.temp_dir)"
+	[[ -n "${work}" ]] || work="/tmp/${app_name}-${username}"
+	src="${work}/src"
+	build="${work}/build"
+	rm -rf "${src}" "${build}" "${install_dir:?}"
+	mkdir -p "${src}" "${install_dir}"
+	zenfw::git::clone "${app_repo}" "${src}" "$(app::update_branch)"
+	zenfw::workspace::cmake::install "${src}" "${install_dir}" "" "${build}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.shared.cmake_install_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	[[ -x "${install_dir}/bin/znc" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.znc.znc_missing_at_bin_znc" "${app_name}" "${install_dir}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	rm -rf "${src}" "${build}"
+}
+
+_write_initial_conf() {
+	local conf_file="${1:?}" port="${2:?}" uri_prefix="${3:?}"
+	local salt pass_line digest
+	salt="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 20)"
+	digest="$(printf '%s' "${user_password}${salt}" | openssl dgst -sha256 -hex | awk '{print $NF}')"
+	pass_line="sha256#${digest}#${salt}#"
+	cat >"${conf_file}" <<EOF
+Version = 1.9
+<Listener l>
+	Host = 127.0.0.1
+	Port = ${port}
+	IPv4 = true
+	IPv6 = false
+	SSL = false
+	AllowIRC = true
+	AllowWeb = true
+	URIPrefix = ${uri_prefix}
+</Listener>
+LoadModule = webadmin
+<User ${username}>
+	Pass       = ${pass_line}
+	Admin      = true
+	Nick       = ${username}
+	AltNick    = ${username}_
+	Ident      = ${username}
+	RealName   = ${username}
+	QuitMsg    = ZNC - https://znc.in
+	LoadModule = webadmin
+</User>
+EOF
+}
+
+_patch_listener() {
+	local conf_file="${1:?}" port="${2:?}" uri_prefix="${3:?}"
+	sed -i -E \
+		-e '/<Listener/,/<\/Listener>/ s/^([[:space:]]*Host[[:space:]]*=[[:space:]]*).*/\1127.0.0.1/' \
+		-e "/<Listener/,/<\\/Listener>/ s/^([[:space:]]*Port[[:space:]]*=[[:space:]]*).*/\\1${port}/" \
+		-e '/<Listener/,/<\/Listener>/ s/^([[:space:]]*AllowWeb[[:space:]]*=[[:space:]]*).*/\1true/' \
+		-e "/<Listener/,/<\\/Listener>/ s|^([[:space:]]*URIPrefix[[:space:]]*=[[:space:]]*).*|\\1${uri_prefix}|" \
+		"${conf_file}"
+	grep -q 'LoadModule = webadmin' "${conf_file}" || sed -i '1i LoadModule = webadmin' "${conf_file}"
+}
