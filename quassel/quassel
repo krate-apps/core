@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/quassel/quassel
+# @project KRATE
+# @description Quassel Core with quassel-webserver, both restricted to loopback behind Caddy.
+set -euo pipefail
+
+readonly _NODE_VERSION="20.19.0"
+
+_add() {
+	_prepare_node
+	_fetch_and_build
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local core_port web_port settings_file
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	web_port="${service_default_port//[^0-9]/}"
+	core_port="${service_ssl_port//[^0-9]/}"
+	: "${web_port:?}" "${core_port:?}"
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	zenfw::fs::env::set "${env_file}" "WEB_PORT" "${web_port}"
+	zenfw::fs::env::set "${env_file}" "CORE_PORT" "${core_port}"
+	zenfw::fs::env::set "${env_file}" "DB_BACKEND" "SQLite"
+	zenfw::fs::env::set "${env_file}" "AUTH_AUTHENTICATOR" "Database"
+	zenfw::fs::env::set "${env_file}" "NODE_ENV" "production"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::service::manage stop "${service_unit}" >/dev/null 2>&1 || true
+	_generate_certificate
+	_provision_user "${core_port}"
+	settings_file="${data_dir}/webserver-settings.cjs"
+	cat >"${settings_file}" <<EOF
+module.exports = {
+  default: {
+    host: '127.0.0.1',
+    port: ${core_port},
+    securecore: false
+  },
+  webserver: {
+    listen: '127.0.0.1',
+    port: ${web_port},
+    mode: 'http'
+  },
+  forcedefault: true,
+  prefixpath: '${url_base%/}'
+};
+EOF
+	zenfw::permission::private::set "${settings_file}" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${web_port}" "${url_base}" true "${username}"
+	[[ -e "${install_dir}/bin/quasselcore" ]] && zenfw::permission::exec_exec::set "${install_dir}/bin/quasselcore" "${username}" "${username}"
+	[[ -e "${install_dir}/quassel-run" ]] && zenfw::permission::exec_exec::set "${install_dir}/quassel-run" "${username}" "${username}"
+	zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_prepare_node
+	_fetch_and_build
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+# APT build deps come from the manifest via lifecycle; only Node/pnpm is handler-side.
+_prepare_node() {
+	local pnpm_home="/home/${username}/.local/share/pnpm"
+	zenfw::workspace::pnpm::prepare "${username}"
+	zenfw::workspace::user::run "${username}" "/home/${username}" \
+		"export PNPM_HOME='${pnpm_home}'; \
+		export PATH=\"\${PNPM_HOME}/bin:\${PNPM_HOME}:/usr/local/bin:/usr/bin:/bin\"; \
+		/usr/local/bin/pnpm runtime set node '${_NODE_VERSION}' -g; \
+		test -x \"\${PNPM_HOME}/bin/node\""
+}
+
+_generate_certificate() {
+	local cert="${data_dir}/quasselCert.pem" cert_part key_part
+	[[ -f "${cert}" ]] && return 0
+	cert_part="${data_dir}/quasselCert.crt"
+	key_part="${data_dir}/quasselCert.key"
+	openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+		-subj "/CN=localhost" -keyout "${key_part}" -out "${cert_part}" >/dev/null 2>&1
+	cat "${cert_part}" "${key_part}" >"${cert}"
+	rm -f "${cert_part}" "${key_part}"
+	zenfw::permission::private::set "${cert}" "${username}" "${username}"
+}
+
+_provision_user() {
+	local core_port="${1:?}" core config_q user_q password_q base_cmd change_cmd add_cmd
+	core="${install_dir}/bin/quasselcore"
+	printf -v config_q '%q' "${data_dir}"
+	printf -v user_q '%q' "${username}"
+	printf -v password_q '%q' "${user_password}"
+	base_cmd="DB_BACKEND=SQLite AUTH_AUTHENTICATOR=Database ${core} --configdir=${config_q} --port=${core_port} --config-from-environment"
+	change_cmd="printf '%s\\n%s\\n' ${password_q} ${password_q} | ${base_cmd} --change-userpass=${user_q}"
+	if ! zenfw::workspace::user::run "${username}" "${data_dir}" "${change_cmd}"; then
+		add_cmd="printf '%s\\n%s\\n%s\\n' ${user_q} ${password_q} ${password_q} | ${base_cmd} --add-user"
+		zenfw::workspace::user::run "${username}" "${data_dir}" "${add_cmd}"
+	fi
+}
+
+_fetch_and_build() {
+	local src build work web_src web_dir build_env cmake_flags
+	work="${temp_dir:-}"
+	[[ -n "${work}" ]] || work="$(app::cfg install.layout.temp_dir)"
+	[[ -n "${work}" ]] || work="/tmp/${app_name}-${username}"
+	src="${work}/src"
+	build="${work}/build"
+	web_src="${work}/web-src"
+	web_dir="${install_dir}/web"
+	rm -rf "${src}" "${build}" "${web_src}" "${install_dir:?}"
+	mkdir -p "${src}" "${install_dir}"
+	# po/ is the quassel-i18n submodule; cmake add_subdirectory(po) needs CMakeLists.txt.
+	zenfw::git::clone "${app_repo}" "${src}" "$(app::update_branch)" true
+	if [[ ! -f "${src}/po/CMakeLists.txt" ]]; then
+		git -C "${src}" submodule update --init --recursive 2>/dev/null || true
+	fi
+	if [[ ! -f "${src}/po/CMakeLists.txt" ]]; then
+		mkdir -p "${src}/po"
+		printf 'cmake_minimum_required(VERSION 3.5)\n' >"${src}/po/CMakeLists.txt"
+	fi
+	cmake_flags="-DWANT_CORE=ON -DWANT_QTCLIENT=OFF -DWANT_MONO=OFF -DWITH_KDE=OFF -DWITH_WEBENGINE=OFF -DWITH_LDAP=OFF -DEMBED_DATA=ON -DUSE_CCACHE=OFF"
+	zenfw::workspace::cmake::install "${src}" "${install_dir}" "${cmake_flags}" "${build}" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.shared.cmake_install_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	[[ -f "${install_dir}/bin/quasselcore" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.quassel.quasselcore_missing_at_bin_quasselcore" "${app_name}" "${install_dir}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+	zenfw::git::clone "magne4000/quassel-webserver" "${web_src}" "master" false
+	zenfw::fs::move "${web_src}" "${web_dir}"
+	_patch_web_client "${web_dir}"
+	python3 -c 'import json, pathlib; p=pathlib.Path(__import__("sys").argv[1]); d=json.loads(p.read_text()); d.setdefault("scripts", {})["krate:ready"]="true"; p.write_text(json.dumps(d, indent=2) + "\n")' \
+		"${web_dir}/package.json"
+	cat >"${web_dir}/.npmrc" <<'EOF'
+engine-strict=false
+strict-dep-builds=false
+audit=false
+ignore-dep-scripts=false
+use-node-version=20.19.0
+manage-package-manager-versions=true
+EOF
+	install -m 0755 "${app_dir}/quassel-run" "${install_dir}/quassel-run"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	build_env="PNPM_HOME=/home/${username}/.local/share/pnpm PATH=/home/${username}/.local/share/pnpm/bin:/home/${username}/.local/share/pnpm:/usr/local/bin:/usr/bin:/bin CI=true NODE_ENV=production"
+	zenfw::workspace::node::build "${web_dir}" "${username}" krate:ready "${build_env}"
+	[[ -e "${install_dir}/bin/quasselcore" ]] && zenfw::permission::exec_exec::set "${install_dir}/bin/quasselcore" "${username}" "${username}"
+	[[ -e "${install_dir}/quassel-run" ]] && zenfw::permission::exec_exec::set "${install_dir}/quassel-run" "${username}" "${username}"
+	rm -rf "${src}" "${build}"
+}
+
+_patch_web_client() {
+	local web_dir="${1:?}"
+	python3 -c '
+from pathlib import Path
+import sys
+
+for relative in (
+    "public/javascripts/ng-quassel.js",
+    "public/javascripts/controller/QuasselController.js",
+):
+    path = Path(sys.argv[1], relative)
+    source = path.read_text(encoding="utf-8")
+    source = source.replace("$config.get('\''securecore'\'', true)", "false")
+    source = source.replace(
+        "$config.get('\''securecore'\'', $scope.securecoreconnection)",
+        "false",
+    )
+    path.write_text(source, encoding="utf-8")
+' "${web_dir}"
+	grep -Fq "securecore: false" "${web_dir}/public/javascripts/ng-quassel.js"
+}
+

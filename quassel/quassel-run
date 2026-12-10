@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${CORE_PORT:?}"
+: "${WEB_PORT:?}"
+
+install_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+data_dir="${HOME}/.config/quassel"
+core_pid=
+web_pid=
+
+cleanup() {
+	trap - EXIT INT TERM
+	[[ -z "${web_pid}" ]] || kill "${web_pid}" 2>/dev/null || true
+	[[ -z "${core_pid}" ]] || kill "${core_pid}" 2>/dev/null || true
+	[[ -z "${web_pid}" ]] || wait "${web_pid}" 2>/dev/null || true
+	[[ -z "${core_pid}" ]] || wait "${core_pid}" 2>/dev/null || true
+}
+
+trap 'exit 143' INT TERM
+trap cleanup EXIT
+
+"${install_dir}/bin/quasselcore" \
+	"--configdir=${data_dir}" \
+	--listen=127.0.0.1 \
+	"--port=${CORE_PORT}" \
+	--config-from-environment &
+core_pid=$!
+
+"${HOME}/.local/share/pnpm/bin/node" "${install_dir}/web/app.js" \
+	--config "${data_dir}/webserver-settings.cjs" \
+	--listen 127.0.0.1 \
+	--port "${WEB_PORT}" \
+	--mode http &
+web_pid=$!
+
+set +e
+wait -n "${core_pid}" "${web_pid}"
+status=$?
+set -e
+exit "${status}"
