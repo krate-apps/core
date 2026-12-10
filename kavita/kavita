@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/kavita/kavita
+# @project KRATE
+# @description Kavita — linux-x64 tarball; config/ persisted under data_dir (never wiped on update).
+set -euo pipefail
+
+_add() {
+	_fetch_package
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port base settings_file
+	mkdir -p "${data_dir}/config"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	base="${url_base:-/}"
+	[[ -n "${base}" ]] || base="/"
+	# Persist config beside data_dir; binary expects ./config relative to WorkingDirectory.
+	if [[ -d "${install_dir}/config" && ! -L "${install_dir}/config" ]]; then
+		# First install: seed data_dir from packaged config if empty.
+		if [[ ! -f "${data_dir}/config/appsettings.json" && ! -f "${data_dir}/config/appsettings-init.json" ]]; then
+			for f in "${install_dir}/config"/*; do
+				[[ -e "${f}" ]] || continue
+				zenfw::fs::copy "${f}" "${data_dir}/config/$(basename "${f}")" || true
+			done
+		fi
+		rm -rf "${install_dir}/config"
+	fi
+	ln -sfn "${data_dir}/config" "${install_dir}/config"
+	settings_file="${data_dir}/config/appsettings.json"
+	if [[ ! -f "${settings_file}" && -f "${data_dir}/config/appsettings-init.json" ]]; then
+		zenfw::fs::copy "${data_dir}/config/appsettings-init.json" "${settings_file}"
+	fi
+	if [[ ! -f "${settings_file}" ]]; then
+		cat >"${settings_file}" <<EOF
+{
+  "TokenKey": "$(openssl rand -base64 36 | tr '+/' '-_' | tr -d '=\n')",
+  "Port": ${default_port},
+  "IpAddresses": "127.0.0.1",
+  "BaseUrl": "${base}",
+  "Cache": 75
+}
+EOF
+	fi
+	if grep -q '"Port"' "${settings_file}"; then
+		sed -i -E "s/\"Port\"[[:space:]]*:[[:space:]]*[0-9]+/\"Port\": ${default_port}/" "${settings_file}"
+	else
+		sed -i "s/{/{\n  \"Port\": ${default_port},/" "${settings_file}"
+	fi
+	sed -i -E \
+		-e 's/"IpAddresses"[[:space:]]*:[[:space:]]*"[^"]*"/"IpAddresses": "127.0.0.1"/' \
+		-e "s|\"BaseUrl\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"BaseUrl\": \"${base}\"|" \
+		"${settings_file}"
+	if ! grep -q '"TokenKey"' "${settings_file}"; then
+		sed -i "s/{/{\n  \"TokenKey\": \"$(openssl rand -base64 36 | tr '+/' '-_' | tr -d '=\n')\",/" "${settings_file}"
+	fi
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	[[ -e "${install_dir}/Kavita" ]] && zenfw::permission::exec_exec::set "${install_dir}/Kavita" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_fetch_package
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+# Replace package binaries only — never wipe data_dir or install_dir/config (symlink).
+_fetch_package() {
+	local tmpdir src
+	tmpdir="$(mktemp -d)"
+	app::release::get "${tmpdir}"
+	src="${tmpdir}"
+	if [[ -f "${tmpdir}/Kavita/Kavita" ]]; then
+		src="${tmpdir}/Kavita"
+	elif [[ -f "${tmpdir}/Kavita" && -d "${tmpdir}/config" ]]; then
+		src="${tmpdir}"
+	else
+		src="$(find "${tmpdir}" -type f -name Kavita -printf '%h\n' -quit 2>/dev/null || true)"
+		[[ -n "${src}" ]] || {
+			printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.kavita.kavita_binary_missing_after_extract" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+			rm -rf "${tmpdir}"
+			return 1
+		}
+	fi
+	mkdir -p "${install_dir}"
+	# Preserve config symlink / directory under install_dir.
+	find "${install_dir}" -mindepth 1 -maxdepth 1 ! -name config -exec rm -rf {} + 2>/dev/null || true
+	# Copy package tree excluding config (live config lives under data_dir).
+	for f in "${src}"/* "${src}"/.[!.]*; do
+		[[ -e "${f}" ]] || continue
+		[[ "$(basename "${f}")" == config ]] && continue
+		zenfw::fs::copy "${f}" "${install_dir}/$(basename "${f}")"
+	done
+	# If packaged config exists and data_dir has none yet, seed once.
+	if [[ -d "${src}/config" ]]; then
+		mkdir -p "${data_dir}/config"
+		if [[ ! -f "${data_dir}/config/appsettings.json" && ! -f "${data_dir}/config/appsettings-init.json" ]]; then
+			for f in "${src}/config"/*; do
+				[[ -e "${f}" ]] || continue
+				zenfw::fs::copy "${f}" "${data_dir}/config/$(basename "${f}")"
+			done
+		fi
+	fi
+	zenfw::permission::exec_exec::set "${install_dir}/Kavita" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	[[ -e "${install_dir}/Kavita" ]] && zenfw::permission::exec_exec::set "${install_dir}/Kavita" "${username}" "${username}"
+	rm -rf "${tmpdir}"
+}
+
+# Probe must not read the ELF binary as a version string (breaks SQL insert).
