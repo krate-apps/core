@@ -1,0 +1,81 @@
+id: autopulse
+multi_user: true
+runtime:
+  kind: systemd
+  service_template: autopulse@.service
+dependencies:
+  apt:
+    common:
+      packages: curl ca-certificates
+install:
+  layout:
+    backup_dir: /home/%i/.krate/backups/autopulse
+    data_dir: /home/%i/.config/autopulse
+    install_dir: /opt/%i/autopulse
+    temp_dir: /home/%i/.tmp/autopulse
+  release:
+    # Matches autopulse-x86_64-unknown-linux-musl.tar.gz
+    asset: x86_64-unknown-linux-musl.tar.gz
+    branches:
+      main: release
+      beta: prerelease
+  executable:
+    - /opt/%i/autopulse/autopulse
+systemd:
+  unit:
+    TimeoutStopSec: 30
+    Type: simple
+    Restart: on-failure
+    RestartSec: "10"
+    WorkingDirectory: /home/%i/.config/autopulse
+  environment:
+    file:
+      path: /home/%i/.krate/applications/autopulse.env
+      mode: "0600"
+      variables:
+        TMPDIR: /home/%i/.tmp/autopulse
+        HOME: /home/%i
+  exec:
+    pre:
+      - /bin/mkdir
+      - -p
+      - /home/%i/.tmp/autopulse
+      - /home/%i/.config/autopulse
+      - /home/%i/medias/libraries
+    start:
+      - /opt/%i/autopulse/autopulse
+      - --config
+      - /home/%i/.config/autopulse/config.yaml
+files:
+  service: /etc/systemd/system/autopulse@.service
+  config:
+    - /home/%i/.config/autopulse/config.yaml
+    - /home/%i/.krate/applications/autopulse.env
+  database:
+    - /home/%i/.config/autopulse/autopulse.db
+  proxy:
+    - /etc/caddy/softwares/%i.autopulse.caddy
+  binary:
+    - /opt/%i/autopulse/autopulse
+autogen:
+  - default_port
+security:
+  network: true
+  filesystem:
+    read_write:
+      - /home/%i/.config/autopulse
+      - /home/%i/.tmp/autopulse
+      - /home/%i/.krate/backups/autopulse
+      - /home/%i/.krate/applications
+      - /home/%i/medias/libraries
+    read_only:
+      - /opt/%i/autopulse
+version:
+  probes:
+    - type: executable
+      cmd: "{install_dir}/autopulse"
+      args: --version
+      regex: '(?:autopulse\s+)?v?([0-9]+\.[0-9]+[^\s]*)'
+      requires: inactive
+    - type: file
+      path: "{data_dir}/VERSION"

@@ -1,0 +1,19 @@
+id: autopulse
+name: Autopulse
+description: "Near real-time Plex/Emby/Jellyfin/Audiobookshelf updates from *arr webhooks (autoscan successor)."
+links:
+  homepage: https://github.com/dan-online/autopulse
+  documentation: https://autopulse.dancodes.online/
+  source: https://github.com/dan-online/autopulse
+  krate_docs: https://runkrate.com/docs/software/community/autopulse
+tier: pro
+category: automation
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
