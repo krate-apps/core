@@ -1,0 +1,19 @@
+id: unmanic
+name: Unmanic
+description: "Library optimiser — schedule scans and process media with plugins (FFmpeg and custom commands)."
+links:
+  homepage: https://docs.unmanic.app
+  documentation: https://docs.unmanic.app/docs/
+  source: https://github.com/Unmanic/unmanic
+  krate_docs: https://runkrate.com/docs/software/community/unmanic
+tier: pro
+category: transcode
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch

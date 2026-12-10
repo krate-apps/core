@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/unmanic/unmanic
+# @project KRATE
+# @description Unmanic — uv venv + PyPI wheel (clone for source); web UI on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	zenfw::workspace::uv::install
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port cache_dir
+	cache_dir="/home/${username}/.tmp/${app_name}"
+	mkdir -p \
+		"${data_dir}/config" \
+		"${data_dir}/plugins" \
+		"${data_dir}/userdata" \
+		"${data_dir}/logs" \
+		"${cache_dir}/cache" \
+		"$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	_patch_settings "${data_dir}/config/settings.json" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	rm -rf "${install_dir:?}"/* "${install_dir:?}"/.[!.]* 2>/dev/null || true
+	zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+# Isolated `uv pip install .` / git+ sees version UNKNOWN (setuptools) and times out (143).
+# Create the venv as the instance user; install the PyPI wheel (valid version + frontend).
+_provision_runtime() {
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	zenfw::workspace::user::run "${username}" "${install_dir}" \
+		"uv venv --clear .venv && { [[ -f requirements.txt ]] && uv pip install -r requirements.txt; true; } && uv pip install --upgrade unmanic" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.unmanic.pypi_wheel_failed_wrapping_cloned_source" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		_patch_source_version
+		if [[ ! -x "${install_dir}/.venv/bin/python" ]]; then
+			zenfw::workspace::user::run "${username}" "${install_dir}" \
+				"uv venv --clear .venv && { [[ -f requirements.txt ]] && uv pip install -r requirements.txt; true; }" || {
+				printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.unmanic.uv_venv_requirements_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+				return 1
+			}
+		fi
+		_write_wrapper
+	}
+	test -x "${install_dir}/.venv/bin/unmanic"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
+
+_patch_source_version() {
+	local f
+	for f in "${install_dir}/unmanic/version.py" "${install_dir}/unmanic/__init__.py" "${install_dir}/setup.py"; do
+		[[ -f "${f}" ]] || continue
+		sed -i -E \
+			-e 's/version[[:space:]]*=[[:space:]]*["'\'']UNKNOWN["'\'']/version="0.0.0+krate"/' \
+			-e 's/__version__[[:space:]]*=[[:space:]]*["'\'']UNKNOWN["'\'']/__version__="0.0.0+krate"/' \
+			"${f}"
+	done
+}
+
+_write_wrapper() {
+	cat >"${install_dir}/.venv/bin/unmanic" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="${install_dir}\${PYTHONPATH:+:\${PYTHONPATH}}"
+exec "${install_dir}/.venv/bin/python" -c 'from unmanic.service import main; main()' "\$@"
+EOF
+	zenfw::permission::exec_exec::set "${install_dir}/.venv/bin/unmanic" "${username}" "${username}"
+}
+
+_patch_settings() {
+	local settings_file="${1:?}" port="${2:?}"
+	[[ -f "${settings_file}" ]] || return 0
+	sed -i -E \
+		-e "s/\"ui_port\"[[:space:]]*:[[:space:]]*[0-9]+/\"ui_port\": ${port}/" \
+		-e 's/"ui_address"[[:space:]]*:[[:space:]]*"[^"]*"/"ui_address": "127.0.0.1"/' \
+		"${settings_file}"
+}
