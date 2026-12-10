@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/headphones/headphones
+# @project KRATE
+# @description Headphones — git clone (vendored deps) + uv/venv; web UI on loopback + Caddy.
+set -euo pipefail
+
+_add() {
+	zenfw::workspace::uv::install
+	rm -rf "${install_dir:?}" 2>/dev/null || true
+	mkdir -p "${install_dir}"
+	zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port config_file http_root timezone
+	mkdir -p "${data_dir}" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	default_port="${service_default_port//[^0-9]/}"
+	: "${default_port:?}"
+	timezone="$(readlink -f /etc/localtime 2>/dev/null || true)"
+	if [[ "${timezone}" == /usr/share/zoneinfo/* ]]; then
+		timezone="${timezone#/usr/share/zoneinfo/}"
+	else
+		timezone="$(tr -d '[:space:]' </etc/timezone 2>/dev/null || true)"
+	fi
+	[[ -n "${timezone}" && -e "/usr/share/zoneinfo/${timezone}" ]] || timezone="Etc/UTC"
+	config_file="${data_dir}/config.ini"
+	http_root="${url_base}"
+	[[ "${http_root}" == */ ]] || http_root="${http_root}/"
+	[[ "${http_root}" == /* ]] || http_root="/${http_root}"
+	[[ "${http_root}" == "/" ]] && http_root="/"
+	if [[ ! -f "${config_file}" ]]; then
+		cat >"${config_file}" <<EOF
+[General]
+http_port = ${default_port}
+http_host = 127.0.0.1
+http_root = ${http_root}
+http_proxy = 1
+launch_browser = 0
+EOF
+	else
+		grep -q '^\[General\]' "${config_file}" || printf '\n[General]\n' >>"${config_file}"
+		for pair in "http_port=${default_port}" "http_host=127.0.0.1" "http_root=${http_root}" \
+			"http_proxy=1" "launch_browser=0"; do
+			key="${pair%%=*}"
+			val="${pair#*=}"
+			if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "${config_file}"; then
+				sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key} = ${val}|" "${config_file}"
+			else
+				sed -i "/^\[General\]/a ${key} = ${val}" "${config_file}"
+			fi
+		done
+	fi
+	zenfw::fs::env::set "${env_file}" "PORT" "${default_port}"
+	zenfw::fs::env::set "${env_file}" "TZ" "${timezone}"
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+	zenfw::proxy::generate "${app_name}" "${default_port}" "${url_base}" true "${username}"
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	rm -rf "${install_dir:?}"/* "${install_dir:?}"/.[!.]* 2>/dev/null || true
+	zenfw::git::clone "${app_repo}" "${install_dir}" "$(app::update_branch)"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	_provision_runtime
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_provision_runtime() {
+	# Vendored libs under lib/; venv provides an isolated Python interpreter.
+	printf '3.12\n' >"${install_dir}/.python-version"
+	if [[ -f "${install_dir}/requirements.txt" ]]; then
+		zenfw::workspace::venv::create "${install_dir}" "${username}" true
+	else
+		zenfw::workspace::venv::create "${install_dir}" "${username}" false
+	fi
+	test -f "${install_dir}/Headphones.py"
+	test -x "${install_dir}/.venv/bin/python"
+	zenfw::permission::exec_exec::set "${install_dir}/.venv" "${username}" "${username}"
+}
+
+# File probe on Headphones.py returns the shebang, not a version.
