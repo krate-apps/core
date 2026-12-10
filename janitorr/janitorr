@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090,SC2154
+[[ -n "${KRATE_HANDLER_CONTEXT_FILE:-}" && -f "${KRATE_HANDLER_CONTEXT_FILE}" ]] && . "${KRATE_HANDLER_CONTEXT_FILE}"
+# @file applications/community/janitorr/janitorr
+# @project KRATE
+# @description Janitorr — latest GitHub release source + ./gradlew bootJar; no web UI / no proxy.
+set -euo pipefail
+
+_add() {
+	_ensure_jdk
+	_build_jar
+	zenfw::service::generate "${app_name}" false false
+	_config
+}
+
+_config() {
+	local default_port
+	mkdir -p "${data_dir}/logs" "$(dirname "${env_file}")"
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+	_seed_application_yml
+	[[ -f "${env_file}" ]] || : >"${env_file}"
+	# Spring Boot loads additional config from data_dir (application.yml lives there).
+	zenfw::fs::env::set "${env_file}" "SPRING_CONFIG_ADDITIONAL_LOCATION" "optional:file:${data_dir}/"
+	# Optional: SERVER_PORT only matters on older builds that still embed Tomcat/actuator.
+	default_port="${service_default_port:-}"
+	default_port="${default_port//[^0-9]/}"
+	if [[ -n "${default_port}" ]]; then
+		zenfw::fs::env::set "${env_file}" "SERVER_PORT" "${default_port}"
+	fi
+	zenfw::permission::private::set "${env_file}" "${username}" "${username}"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	# No web UI / no Caddy (v2+ removed the HTTP listener entirely).
+	zenfw::service::manage start "${service_unit}" || zenfw::service::manage restart "${service_unit}"
+}
+
+_update() {
+	zenfw::service::manage stop "${service_unit}"
+	_ensure_jdk
+	_build_jar
+	_config
+	zenfw::software::backup::create "${app_name}" "user" "${data_dir}" "${username}"
+}
+
+_ensure_jdk() {
+	# Upstream toolchain is Java 25. Do not fall back to 21: Gradle would then
+	# auto-download Adoptium 25 and the installer looks hung.
+	if ! zenfw::dependency::apt::install_inline "openjdk-25-jdk-headless" 2>/dev/null; then
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.janitorr.neither_openjdk_25_jdk_headless_nor_openjdk_21_jdk_eb70ad23" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	fi
+	zenfw::verify::command java || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.shared.java_binary_missing_after_apt_install" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		return 1
+	}
+}
+
+_build_jar() {
+	local srcdir jar temp_directory java_home gradle_home
+	temp_directory="$(app::cfg install.layout.temp_dir)"
+	[[ -n "${temp_directory}" ]] || temp_directory="/home/${username}/.tmp/${app_name}"
+	srcdir="${temp_directory}/src"
+	rm -rf "${srcdir}"
+	mkdir -p "${srcdir}" "${install_dir}"
+	app::release::get "${srcdir}" "${app_repo}" source
+	if [[ ! -f "${data_dir}/application.yml" && -f "${srcdir}/src/main/resources/application-template.yml" ]]; then
+		mkdir -p "${data_dir}"
+		zenfw::fs::copy "${srcdir}/src/main/resources/application-template.yml" "${data_dir}/application.yml"
+	fi
+	# Debian OpenJDK is not Adoptium; drop the vendor pin so Gradle uses JAVA_HOME
+	# instead of downloading Temurin 25 with no installer output.
+	if [[ -f "${srcdir}/build.gradle.kts" ]]; then
+		sed -i '/vendor.set(JvmVendorSpec.ADOPTIUM)/d' "${srcdir}/build.gradle.kts" || true
+	fi
+	# read_exec on the tree is 644 for files; restore +x after, and invoke via bash
+	# in case /tmp is noexec.
+	zenfw::permission::read_exec::set "${srcdir}" "${username}" "${username}"
+	[[ -e "${srcdir}/gradlew" ]] && zenfw::permission::exec_exec::set "${srcdir}/gradlew" "${username}" "${username}"
+	java_home="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+	gradle_home="${temp_directory}/gradle"
+	mkdir -p "${gradle_home}"
+	zenfw::permission::read_exec::set "${gradle_home}" "${username}" "${username}"
+	printf '%s\n' "Building ${app_name} (Gradle bootJar; first run downloads the wrapper)..."
+	zenfw::workspace::user::run "${username}" "${srcdir}" \
+		"JAVA_HOME=$(printf '%q' "${java_home}") GRADLE_USER_HOME=$(printf '%q' "${gradle_home}") bash ./gradlew --no-daemon --console=plain --no-watch-fs -Dorg.gradle.java.installations.auto-download=false -x test -x processAot -x processTestAot -x bootBuildImage bootJar" || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.janitorr.gradlew_bootjar_failed" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		rm -rf "${srcdir}"
+		return 1
+	}
+	jar="$(find "${srcdir}/build/libs" -type f -name '*.jar' ! -name '*-plain.jar' -print -quit 2>/dev/null || true)"
+	[[ -n "${jar}" && -f "${jar}" ]] || {
+		printf '%s\n' "$(zenfw::intl::trans "lifecycle.error.janitorr.bootjar_output_missing_under_build_libs" "${app_name}" 2>/dev/null | awk 'NR==1{print; exit}')" >&2
+		rm -rf "${srcdir}"
+		return 1
+	}
+	zenfw::fs::move "${jar}" "${install_dir}/janitorr.jar"
+	zenfw::permission::read_exec::set "${install_dir}/janitorr.jar" "${username}" "${username}"
+	app::version::set "$(basename "${jar}" .jar | sed "s/^janitorr-//;s/-SNAPSHOT$//")"
+	zenfw::permission::read_exec::set "${install_dir}" "${username}" "${username}"
+	rm -rf "${srcdir}"
+}
+
+_seed_application_yml() {
+	local yml="${data_dir}/application.yml" template
+	[[ -f "${yml}" ]] && return 0
+	# Prefer upstream template from a shallow clone tip if already built; else minimal stub.
+	template="$(find /tmp -path '*/janitorr*/src/main/resources/application-template.yml' -print -quit 2>/dev/null || true)"
+	if [[ -z "${template}" || ! -f "${template}" ]]; then
+		# Fetch template once without full build tree.
+		if curl -fsSL -o "${yml}.tmp" \
+			"https://raw.githubusercontent.com/Schaka/janitorr/main/src/main/resources/application-template.yml" 2>/dev/null; then
+			zenfw::fs::move "${yml}.tmp" "${yml}"
+		else
+			cat >"${yml}" <<'EOF'
+# Janitorr — copy settings from upstream application-template.yml and edit before relying on deletes.
+# Docs: https://github.com/Schaka/janitorr/wiki
+# Dry-run stays on until you intentionally disable it.
+application:
+  dry-run: true
+logging:
+  level:
+    com.github.schaka: INFO
+  file:
+    name: "logs/janitorr.log"
+EOF
+		fi
+	else
+		zenfw::fs::copy "${template}" "${yml}"
+	fi
+	# Point file logging into data_dir/logs when template uses /logs.
+	if grep -q '/logs/janitorr.log' "${yml}" 2>/dev/null; then
+		zenfw::fs::replace "${yml}" "/logs/janitorr.log" "${data_dir}/logs/janitorr.log"
+		rm -f "${yml}.bak"
+	fi
+	zenfw::permission::read_exec::set "${data_dir}" "${username}" "${username}"
+}

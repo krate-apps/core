@@ -1,0 +1,22 @@
+id: janitorr
+name: Janitorr
+description: "Cleans *arr and Jellyfin/Seerr libraries by age and disk space (no web UI)."
+links:
+  homepage: https://github.com/Schaka/janitorr
+  documentation: https://github.com/Schaka/janitorr/wiki
+  source: https://github.com/Schaka/janitorr
+  krate_docs: https://runkrate.com/docs/software/community/janitorr
+tier: pro
+category: automation
+install_mode: local
+autocomplete_options:
+  - -b
+ui_options:
+  branches:
+    options:
+      - main
+      - beta
+    label: app.branch
+  subdomain:
+    enabled: false
+    label: app.subdomain
